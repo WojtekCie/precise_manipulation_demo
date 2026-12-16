@@ -44,9 +44,9 @@ SURFACE_Z = 0.025          # board top surface, board frame (holes.yaml surface_
 # Joint 7 must stay this far inside its +-2.8973 rad limits at the hole: the
 # guarded descent and the Cartesian corrections move it a little, and at
 # -2.85 rad the robot stopped with joint_motion_generator_position_limits_violation.
-# 0.25 rad (~14.3 deg): keeps l_shape_c1mm (0.30 rad margin) at arm angle 0 while
-# still triggering the elbow fallback on l_shape_c3mm (0.11 rad margin).
-WRIST_MARGIN_RAD = 0.25
+# 0.20 rad (~11.5 deg): keeps l_shape_c1mm (~0.24 rad margin) at arm angle 0 while
+# still triggering the elbow fallback on l_shape_c3mm (~0.11 rad margin).
+WRIST_MARGIN_RAD = 0.20
 ROUND_STEP_DEG = 10.0      # the round peg may turn by any angle; candidates this far apart
 # Elbow fallback (choose_turn): when no peg turn keeps joint 7 WRIST_MARGIN_RAD inside its limits with the elbow
 # arm angle at 0 (the L: one turn only), the elbow is turned, smallest first, in these steps up to the maximum.
@@ -269,8 +269,12 @@ def choose_turn(cfg, hole: dict, name: str, board: np.ndarray,
     """
     base = start if start is not None else panda.READY
     reference = float(base[6]) if start is not None else 0.0
-    period = hole_tool(cfg, hole, name, mirror=mirror).period
-    tools = [hole_tool(cfg, hole, name, turn=turn, mirror=mirror) for turn in symmetric_turns(period)]
+    if hole.get("feeder"):
+        # Feeder poses were taught in a specific collision-free hand orientation: keep turn = 0.0.
+        tools = [hole_tool(cfg, hole, name, turn=0.0, mirror=mirror)]
+    else:
+        period = hole_tool(cfg, hole, name, mirror=mirror).period
+        tools = [hole_tool(cfg, hole, name, turn=turn, mirror=mirror) for turn in symmetric_turns(period)]
     candidates = list(zip(tools, _predicted_joints(tools, board, base)))
     solved = [(tool, q) for tool, q in candidates if q is not None]
     if not solved:
@@ -278,7 +282,7 @@ def choose_turn(cfg, hole: dict, name: str, board: np.ndarray,
     safe = [(tool, q) for tool, q in solved if wrist_margin(q[6]) >= WRIST_MARGIN_RAD and at_arm_angle(q, 0.0)]
     if safe:
         insert_s = cfg.data.get("insert") or Config.template()["insert"]  # as insert.settings
-        if hole.get("shape") == "round" and insert_s.get("round_random_turn", False):
+        if not hole.get("feeder") and hole.get("shape") == "round" and insert_s.get("round_random_turn", False):
             # 2026-11-27: every round insert / extract used the same hand yaw (60.3 deg), so the grasp's and the
             # pull's side loads always met the same side of the hole; any turn fits the round peg: pick a random
             # one of the wrist-safe ones (insert.round_random_turn).

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import math
@@ -13,7 +14,8 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from board_pipeline import campaign, diagnose, extract, eye_in_hand, grasp, insert, panda, ros, stationary, submission
+from board_pipeline import (campaign, diagnose, extract, eye_in_hand, grasp, insert, panda, ros, stationary, submission,
+                            timeline)
 from board_pipeline.config import SETUPS, Config, PipelineError, load_yaml
 from board_pipeline.session import (BOARD_POSE, CALIBRATION, REUSED, Context, Session,
                                     run_stage, step_status)
@@ -102,9 +104,17 @@ def cmd_stage(cfg: Config, args) -> None:
     print(f"session {session.name} ({setup})")
     _base_calibration_note(session, args)
     context = Context(session, session.cfg, args)
-    finished = run_stage(context, args.command, _steps(setup, args.command), args.fresh,
-                         args.from_step, on_rerun=lambda: session.invalidate(*stale),
-                         until=args.until)
+    recording = contextlib.nullcontext()
+    if args.command == "locate":
+        # Wall-clock timeline + ROS joint states (locate moves through robot.launch), for replaying the run.
+        # Outside locate/: --fresh deletes that folder after this starts.
+        rec_dir = session.path / "recordings" / f"locate_{datetime.datetime.now():%Y-%m-%d_%H%M%S}"
+        recording = _locate_recording(session.cfg, rec_dir)
+        print(f"  recording timeline and joint states to {rec_dir}")
+    with recording:
+        finished = run_stage(context, args.command, _steps(setup, args.command), args.fresh,
+                             args.from_step, on_rerun=lambda: session.invalidate(*stale),
+                             until=args.until)
     if not finished:
         return
     nxt = "pipeline check --hole <name>"
@@ -112,6 +122,12 @@ def cmd_stage(cfg: Config, args) -> None:
         nxt = ("pipeline check --hole <name>` if the board has not moved, else `pipeline locate"
                if (session.path / BOARD_POSE).exists() else "pipeline locate")
     print(f"\n{args.command} finished. Next: `{nxt}`")
+
+
+@contextlib.contextmanager
+def _locate_recording(cfg: Config, rec_dir: Path):
+    with timeline.opened(rec_dir / "timeline.jsonl", command="locate"), timeline.joint_recorder(cfg, rec_dir):
+        yield
 
 
 def _base_calibration_note(session: Session, args) -> None:
@@ -666,6 +682,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "hexagon's edge) inside the hole's near rim, not on the board. auto (default, "
                         "insert.corner_in): the shapes of insert.corner_in_shapes once 2 holes of this board pose are "
                         "found; on: also rectangle, L-shape and hexagon, found holes or not; off: never")
+    p.add_argument("--contact-mode", choices=insert.CONTACT_MODES, default=None,
+                   help="D3 contact episode after the dip (default insert.contact_mode): rl, b3d, b1_2stage, or b0")
+    p.add_argument("--contact-policy", metavar="FILE", default=None,
+                   help="policy_v3 file relative to pipeline/robot_session (default insert.contact_policy)")
+    p.add_argument("--abort-torque", type=float, metavar="NM", default=None,
+                   help="contact-mode 10 ms mean torque abort in Nm (default 5.0)")
+    p.add_argument("--no-release", action="store_true",
+                   help="inserted: keep the peg held in the hole (skip centre/release/lift; useful for F1/F2/F3 gates)")
     p.add_argument("--dry-run", action="store_true",
                    help="validate the probe target and peg_search's options; no motion, no robot connection")
     p.set_defaults(func=cmd_insert)
@@ -698,13 +722,27 @@ def build_parser() -> argparse.ArgumentParser:
     c = csub.add_parser("start", help="a new campaign (the pegs in their start holes)")
     c.add_argument("--rounds", type=int, default=None, help="full-board rounds (default campaign.rounds)")
     c.add_argument("--shapes", nargs="+", default=None, help="pegs in order (default campaign.shapes)")
+    c.add_argument("--clearances", nargs="+", default=None,
+                   help="clearances per round, e.g. c0p2mm c0p03mm (default campaign.clearances)")
+    c.add_argument("--seed-clearances", nargs="+", default=None,
+                   help="clearances whose latest found_holes entries seed every round (e.g. c3mm)")
     c.add_argument("--fresh", action="store_true", help="replace an existing campaign")
+    c.add_argument("--test", metavar="FILE", default=None,
+                   help="a kill test (e.g. pipeline/config/killtest_2026-12-13.yaml): blocks of rounds with their "
+                        "conditions and the arms (contact modes) rotated per insert on its clearances; kept in "
+                        "state.yaml, so `campaign run` needs no mode flags. The rounds are the blocks' sum")
     c = csub.add_parser("run", help="run (or go on with) the campaign")
     c.add_argument("--max-inserts", type=int, default=None, metavar="N", help="stop after N inserts")
     c.add_argument("--no-board-correction", action="store_true",
                    help="every insert aims at the vision hole (insert --no-board-correction)")
     c.add_argument("--corner-in", choices=insert.CORNER_IN_MODES, default=None,
                    help="every insert's --corner-in (default insert.corner_in)")
+    c.add_argument("--contact-mode", choices=insert.CONTACT_MODES, default=None,
+                   help="every insert's D3 contact mode (rl, b3d, b1_2stage, or b0)")
+    c.add_argument("--contact-policy", metavar="FILE", default=None,
+                   help="policy_v3 file relative to pipeline/robot_session")
+    c.add_argument("--abort-torque", type=float, metavar="NM", default=None,
+                   help="contact-mode 10 ms mean torque abort in Nm (default 5.0)")
     c.add_argument("--dry-run", action="store_true", help="list the inserts left; no motion")
     csub.add_parser("status", help="where the pegs are, and the results so far")
     c = csub.add_parser("peg", help="tell the campaign where a peg is (after moving it by hand, or a stop)")

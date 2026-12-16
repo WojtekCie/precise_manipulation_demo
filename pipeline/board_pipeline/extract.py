@@ -220,7 +220,7 @@ def put_back(cfg, s: dict, out: Path, result: dict, tool, dq, gate: dict, k: int
 
 def run(session, args, probe_target, record: dict | None = None, here: bool = False,
         restart_launch: bool = True, holes_override: dict | None = None,
-        settings_override: dict | None = None) -> dict:
+        settings_override: dict | None = None, extract_override: dict | None = None) -> dict:
     """Pull the peg out of args.hole. record: insert's release record of that hole (else the vision hole). here: the
     arm is already over the peg (no ROS approach; robot.launch may be stopped). Returns {"ok", "peg" ("hand",
     "hole", "unknown"), "out", "result", "error"}."""
@@ -228,6 +228,8 @@ def run(session, args, probe_target, record: dict | None = None, here: bool = Fa
     s, e = insert.settings(cfg), settings(cfg)
     if settings_override:
         s = {**s, **settings_override}
+    if extract_override:
+        e = {**e, **extract_override}
     gate = e.get("grasp_gate") or {}
     holes = holes_override if holes_override is not None else load_yaml(cfg.path(cfg["holes"]))["holes"]
     if args.hole not in holes:
@@ -473,6 +475,14 @@ def run(session, args, probe_target, record: dict | None = None, here: bool = Fa
             if stage not in STAGES_NOTHING_HELD and stage not in STAGES_IN_HOLE:
                 # Out of the hole (the lift failed, or the hand lost the peg after the pull), or it never started.
                 outcome["peg"] = "unknown" if stage in ("lift", "done", "unknown") else "hole"
+                if stage == "lift":
+                    # The pull finished (out of the hole) and only the lift after it aborted (2026-12-03: joint 7
+                    # near its limit at l_shape_c3mm): the hand says whether it still holds the peg at the seat.
+                    state = insert.gripper_state(cfg, s)
+                    if insert.peg_still_held(state, grasp_width, s):
+                        print(f"extract: the peg is out of the hole and still held (hand {state['width'] * 1e3:.2f} mm, "
+                              "grasped); the next move lifts it", flush=True)
+                        outcome.update(ok=True, peg="hand", error=None)
                 break
             contact_above = result.get("contact_above_board")
             if contact_above is None and result.get("contact_tip_z") is not None:

@@ -58,6 +58,9 @@
 // (orientation of the Franka Hand frame), from F_T_NE as configured in Desk and the peg
 // geometry (--peg-tip-z, --peg-axis-y in the hand frame, which is the flange frame rotated
 // -45 deg about z). --tcp asis keeps impedance_control.cpp's setEE (0.16 m along NE z).
+// Compliance centre (--compliance-z, m along EE z; default 0, the tip; negative is back toward the hand): the
+// stiffness and damping act at that point while the EE frame, every target, contact check and log stay at
+// the tip. The press and the extract feed-forward still act at the tip.
 //
 // Posture (arm_angle.h): the arm has one free motion at a fixed tip pose (the elbow turning about the
 // shoulder-wrist line), measured by the arm angle psi (0: elbow straight up, joint 3 at 0). --posture
@@ -80,6 +83,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -97,6 +101,7 @@
 #include <franka/robot.h>
 
 #include "arm_angle.h"
+#include "contact_trial.h"
 #include "policy_episode.h"
 #include "tilt_slide.h"
 
@@ -127,6 +132,13 @@ struct Options {
   double peg_tip_z = 0.1424;
   double peg_axis_y = -0.01649;  // hand -y, as franka_ws grasps (confirmed 2026-11-21; +0.01649 until then)
   double peg_axis_x = 0.0;  // the rectangle and L pegs sit off the hand's y axis (pipeline grasps.yaml)
+  // --hole-tcp X Y Z: the hand-frame tip that --hole-xy / --located-xy refer to (e.g. the pipeline's tip_offset_tcp_m)
+  // when this run's TCP (--peg-axis-x/-y, --peg-tip-z) differs: both are shifted by R_EE(start) (tcp - hole_tcp) in xy,
+  // so they stay the same physical hole (rl_io_spec §8: the L runs at the sim's origin, the pipeline's target moved).
+  bool has_hole_tcp = false;
+  Eigen::Vector3d hole_tcp = Eigen::Vector3d::Zero();
+  // m along EE z from the tip: where the impedance acts (header: Compliance centre); 0 is the tip.
+  double compliance_z = 0.0;
   std::string result_path;  // tilt-slide: --result FILE, the run's outcome and belief as JSON (written on failure too)
   double lift_m = 0.15;  // lift mode: straight up this far
   // peck mode (pipeline insert, holes with >= 2 mm clearance): position-controlled pecks on a hexagonal grid about
@@ -286,6 +298,9 @@ struct Options {
   bool dry_run = false;  // check the options and the trajectory, print the plan, do not connect
   std::string policy_file;    // policy mode: export_policy.py's <name>.txt
   policy::EpisodeConfig episode;  // policy mode; from_hole_depth set from --from-hole
+  // tilt-slide --contact-mode b3d | b1_2stage | rl (D3, docs/rl_io_spec.md v2): the contact episode from the dip
+  // (contact_robot.h) instead of tilt_slide's funnel / hold; its runtime flags and --trial-dir (contact_trial.h).
+  contact::TrialOptions contact;
   tilt_slide::Config tilt;  // tilt-slide mode; press, insert depth, move speed and stiffness set from above
 };
 
@@ -308,7 +323,14 @@ struct Sample {
   std::array<double, 6> f_ext;
   double press;
   double psi, psi_d;  // arm angle and the posture move's target (rad); psi_d NaN with --posture start
+  double unix_time;   // wall clock when the sample was taken (s since the epoch): syncs the log with videos
+  contact::ContactSample contact;  // --contact-mode: the trial's appended state_1khz.csv columns
 };
+
+// Wall-clock seconds since the epoch (system_clock: a vDSO read, cheap enough for the 1 kHz loop).
+double unixNow() {
+  return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 enum Phase { kFollow = 0, kCaptured = 1, kRelease = 2, kLift = 3, kMove = 4, kHold = 5 };
 
@@ -359,6 +381,8 @@ Options parseOptions(int argc, char** argv) {
       o.peg_tip_z = std::stod(next());
     } else if (arg == "--peg-axis-y") {
       o.peg_axis_y = std::stod(next());
+    } else if (arg == "--compliance-z") {
+      o.compliance_z = std::stod(next());
     } else if (arg == "--load-mass") {
       o.load_mass = std::stod(next());
     } else if (arg == "--load-com") {
@@ -463,6 +487,11 @@ Options parseOptions(int argc, char** argv) {
       o.tilt.start_in_hole = true;
     } else if (arg == "--start-above-hole") {
       o.tilt.start_above_hole = true;
+    } else if (arg == "--hole-tcp") {
+      o.has_hole_tcp = true;
+      o.hole_tcp.x() = std::stod(next());
+      o.hole_tcp.y() = std::stod(next());
+      o.hole_tcp.z() = std::stod(next());
     } else if (arg == "--hole-xy") {
       o.tilt.has_hole_xy = true;
       o.tilt.hole_xy.x() = std::stod(next());
@@ -788,6 +817,8 @@ Options parseOptions(int argc, char** argv) {
       o.untrained_stiffness = true;
     } else if (arg == "--dry-run") {
       o.dry_run = true;
+    } else if (o.contact.parse(arg, next)) {
+      // contact_trial.h's flags
     } else {
       fail("unknown option " + arg);
     }
@@ -852,6 +883,15 @@ Options parseOptions(int argc, char** argv) {
   o.tilt.force_sign = o.episode.force_sign;
   o.episode.from_hole_depth = o.tilt.hole_depth;
   o.episode.lift_timeout = o.lift_timeout;
+  if (o.contact.enabled()) {
+    o.contact.clearance_mm = o.episode.clearance_mm > 0.0 ? o.episode.clearance_mm : std::nan("");
+    o.tilt.contact_handoff = true;
+    if (std::abs(o.compliance_z) > 1e-9) {
+      fail("--contact-mode requires --compliance-z 0");
+    }
+  } else if (!o.contact.trial_dir.empty()) {
+    fail("--trial-dir is for --contact-mode (b3d, b1_2stage, rl)");
+  }
   return o;
 }
 
@@ -930,13 +970,52 @@ Eigen::Affine3d flangeToTip(const Options& o) {
   return hand * tip;
 }
 
+// Compliance centre c = tip + R (0, 0, z): r = R (0, 0, z) now, r_d = R_d (0, 0, z) at the target orientation (base
+// frame). Twists move there with a = [I, -[r]x; 0, I] (v_c = v + w x r), the task inertia with a^-T Lambda a^-1, and a
+// wrench found there acts at the tip as a^T W_c = (f, m + r x f). The null space (J_c = a J) is unchanged.
+struct ComplianceShift {
+  Eigen::Vector3d r, r_d;
+  Matrix6d a, a_inv;
+};
+
+Eigen::Matrix3d skew(const Eigen::Vector3d& v) {
+  Eigen::Matrix3d m;
+  m << 0.0, -v.z(), v.y(), v.z(), 0.0, -v.x(), -v.y(), v.x(), 0.0;
+  return m;
+}
+
+ComplianceShift complianceShift(double z, const Eigen::Matrix3d& rotation, const Eigen::Matrix3d& rotation_d) {
+  ComplianceShift c;
+  c.r = rotation * Eigen::Vector3d(0.0, 0.0, z);
+  c.r_d = rotation_d * Eigen::Vector3d(0.0, 0.0, z);
+  c.a.setIdentity();
+  c.a.topRightCorner<3, 3>() = -skew(c.r);
+  c.a_inv.setIdentity();
+  c.a_inv.topRightCorner<3, 3>() = skew(c.r);
+  return c;
+}
+
+// The pose error (tip convention, current minus desired) and twist error at the centre.
+Vector6d centreError(const ComplianceShift& c, const Vector6d& error) {
+  Vector6d e = error;
+  e.head<3>() += c.r - c.r_d;
+  return e;
+}
+
+Vector6d centreTwistError(const ComplianceShift& c, const Vector6d& twist, const Vector6d& twist_d) {
+  Vector6d twist_d_c = twist_d;
+  twist_d_c.head<3>() += twist_d.tail<3>().cross(c.r_d);
+  return c.a * twist - twist_d_c;
+}
+
 std::array<double, 16> toArray(const Eigen::Affine3d& transform) {
   std::array<double, 16> out{};
   Eigen::Map<Eigen::Matrix4d>(out.data()) = transform.matrix();
   return out;
 }
 
-void writeLog(const std::string& path, const std::vector<Sample>& log, size_t count) {
+// contact_columns: trial_log_schema.md §3's appended columns (the trial's state_1khz.csv).
+void writeLog(const std::string& path, const std::vector<Sample>& log, size_t count, bool contact_columns = false) {
   std::ofstream file(path);
   if (!file) {
     std::cerr << "cannot write " << path << std::endl;
@@ -956,7 +1035,11 @@ void writeLog(const std::string& path, const std::vector<Sample>& log, size_t co
   for (const char* axis : {"fx", "fy", "fz", "tx", "ty", "tz"}) {
     file << ",f_ext_" << axis;
   }
-  file << ",psi,psi_d\n";
+  if (contact_columns) {
+    file << ",psi,psi_d" << contact::kContactColumns << "\n";
+  } else {
+    file << ",psi,psi_d,unix_time\n";
+  }
   file.precision(10);
   for (size_t i = 0; i < count; ++i) {
     const Sample& s = log[i];
@@ -974,9 +1057,32 @@ void writeLog(const std::string& path, const std::vector<Sample>& log, size_t co
     for (double v : s.f_ext) {
       file << "," << v;
     }
-    file << "," << s.psi << "," << s.psi_d << "\n";
+    if (contact_columns) {
+      file << "," << s.psi << "," << s.psi_d;
+      contact::writeContactColumns(file, s.contact);
+      file << "\n";
+    } else {
+      file << "," << s.psi << "," << s.psi_d << "," << std::setprecision(16) << s.unix_time
+           << std::setprecision(10) << "\n";
+    }
   }
   std::cout << "wrote " << count << " samples to " << path << std::endl;
+}
+
+// --trial-dir (trial_log_schema.md v1): state_1khz.csv, policy_15hz.csv, result.json (header.json: at the start).
+void writeTrial(const contact::Trial* trial, const std::vector<Sample>& log, size_t count, const std::string& stage,
+                const std::string& error, const tilt_slide::TiltSlide* tilt, double max_compute_us) {
+  if (!trial || !trial->logging()) {
+    return;
+  }
+  try {
+    writeLog(trial->dir() + "/state_1khz.csv", log, count, true);
+    trial->writePolicyCsv();
+    trial->writeResult(stage, error, tilt, max_compute_us, 0.0);
+    std::cout << "trial: " << trial->dir() << std::endl;
+  } catch (const std::exception& ex) {
+    std::cerr << "trial files: " << ex.what() << std::endl;
+  }
 }
 
 std::string jsonString(const std::string& text) {
@@ -1085,6 +1191,8 @@ int main(int argc, char** argv) {
   std::string result_path;
   std::string stage = "options";
   std::unique_ptr<tilt_slide::TiltSlide> tilt;
+  std::unique_ptr<contact::Trial> trial;  // --contact-mode (kept outside the try block: the trial's files on failure too)
+  double run_max_compute_us = 0.0;
   Eigen::Vector3d result_start = Eigen::Vector3d::Constant(std::nan(""));
   Eigen::Vector3d result_end = result_start;
   if (std::ifstream(log_path).good()) {
@@ -1107,6 +1215,30 @@ int main(int argc, char** argv) {
                           centre_mode || extract_mode;  // no trajectory file
     if ((tilt_mode || policy_mode || sign_mode) && (o.tcp != "tip" || o.law != "stiffness")) {
       fail("tilt-slide, policy and force-sign need --tcp tip and --law stiffness (they work at the peg tip)");
+    }
+    if (o.contact.enabled()) {
+      if (!tilt_mode) {
+        fail("--contact-mode is for tilt-slide");
+      }
+      contact::RobotInfo info;
+      info.stiffness = o.stiffness;
+      info.damping_ratio = o.damping_ratio;
+      info.cutoff_hz = o.cutoff_hz;
+      info.force_sign = o.episode.force_sign;
+      info.tilt_deg = o.tilt.tilt_deg;
+      info.slide_dir_deg = o.tilt.slide_dir_deg;
+      info.approach = o.tilt.approach;
+      info.tcp = Eigen::Vector3d(o.peg_axis_x, o.peg_axis_y, o.peg_tip_z);
+      if (o.has_hole_tcp) {
+        info.hole_tcp = o.hole_tcp;
+      }
+      info.board_plane_source = o.tilt.has_board_plane ? "given" : "probe";
+      for (int j = 0; j < 7; ++j) {
+        info.joint_offsets[j] = o.joint_offsets(j);
+      }
+      info.load_mass = o.load_mass;
+      trial = std::make_unique<contact::Trial>(o.contact, info, std::vector<std::string>(argv, argv + argc));
+      std::cout << trial->summary() << std::endl;
     }
     const bool hold_psi =
         o.posture == "arm-angle" && !lift_mode && !move_mode && !peck_mode && !centre_mode && !extract_mode;
@@ -1164,6 +1296,8 @@ int main(int argc, char** argv) {
     std::cout << "torque command cutoff " << o.cutoff_hz << " Hz" << std::endl;
     std::cout << "law " << o.law << ", tcp " << o.tcp << ", stiffness " << o.stiffness.transpose()
               << ", press " << o.press << " N, insert press " << o.insert_press << " N" << std::endl;
+    std::cout << "compliance centre " << o.compliance_z * 1e3 << " mm along EE z from the tip"
+              << (o.compliance_z != 0.0 ? " (targets and logs stay at the tip)" : "") << std::endl;
     if (hold_psi) {
       std::cout << "posture: move along the self-motion to arm angle "
                 << (std::isnan(o.arm_angle_deg) ? std::string("(the start's)") : std::to_string(o.arm_angle_deg) + " deg")
@@ -1575,6 +1709,7 @@ int main(int argc, char** argv) {
           if (log_count < log.size()) {
             Sample sample{};
             sample.time = move_time;
+            sample.unix_time = unixNow();
             sample.phase = phase0 + static_cast<int>(k);
             sample.q = state.q;
             sample.dq = state.dq;
@@ -2059,7 +2194,11 @@ int main(int argc, char** argv) {
             const bool stalled = vz_ema > -0.4 * o.extract_speed;
             const double held = lag - lag_mean;
             const double up_force = f_mean - f_fast;  // positive = upward push on roof (own(2) becomes more negative)
-            if (stalled && (held > o.extract_max_held ||
+            // Require >= 1.5 N upward force on the normal held-back branch so a 0.5 N free-air friction lag
+            // (e.g. l_shape_c3mm at arm_angle -5 deg, vz ~ -1.9 mm/s) does not trigger a false mid-air roof contact;
+            // keep 2.5x extract_max_held (2.5 mm) as a force-free backstop.
+            if (stalled && ((held > o.extract_max_held && up_force > 1.5) ||
+                            held > std::max(0.0025, 2.5 * o.extract_max_held) ||
                             (held > 0.0004 && up_force > o.extract_contact_force))) {
               contact_z = p.z();
               std::cout << "extract: roof on the peg top at tip z " << contact_z * 1e3 << " mm ("
@@ -2237,11 +2376,15 @@ int main(int argc, char** argv) {
           fail("task inertia not positive definite (near a singularity)");
         }
         const Matrix6d lambda = lambda_ldlt.solve(Matrix6d::Identity());
-        Vector6d scaled = error;
+        // The spring and damper at the compliance centre; spring (hold_ff's source) is their tip-equivalent.
+        const ComplianceShift cs = complianceShift(o.compliance_z, pose.linear(), r_d);
+        const Matrix6d lambda_c = cs.a_inv.transpose() * lambda * cs.a_inv;
+        Vector6d scaled = centreError(cs, error);
         scaled.tail<3>() *= 2.0;
-        const Vector6d damping = 2.0 * o.damping_ratio * (k.cwiseProduct(lambda.diagonal())).array().sqrt();
-        spring = -k.cwiseProduct(scaled);
-        Vector6d wrench = spring - damping.cwiseProduct(twist - twist_d) + hold_ff;
+        const Vector6d damping = 2.0 * o.damping_ratio * (k.cwiseProduct(lambda_c.diagonal())).array().sqrt();
+        spring = cs.a.transpose() * (-k.cwiseProduct(scaled));
+        Vector6d wrench =
+            spring - cs.a.transpose() * damping.cwiseProduct(centreTwistError(cs, twist, twist_d)) + hold_ff;
         Vector7d tau_d = jacobian.transpose() * wrench + coriolis;
         const Eigen::Matrix<double, 7, 6> jacobian_bar = mass_inverse * jacobian.transpose() * lambda;
         const Matrix7d nullspace = Matrix7d::Identity() - jacobian.transpose() * jacobian_bar.transpose();
@@ -2249,6 +2392,7 @@ int main(int argc, char** argv) {
         if (log_count < log.size()) {
           Sample sample{};
           sample.time = move_time;
+          sample.unix_time = unixNow();
           sample.traj_time = t;
           sample.phase = phase;
           sample.press = press;
@@ -2414,6 +2558,7 @@ int main(int argc, char** argv) {
           if (log_count < log.size()) {
             Sample sample{};
             sample.time = move_time;
+            sample.unix_time = unixNow();
             sample.phase = 95;
             sample.q = state.q;
             sample.dq = state.dq;
@@ -2567,8 +2712,11 @@ int main(int argc, char** argv) {
                  " mm further off the commanded one than at the descent's start");
           }
           if (!stopping) {
-            if (s_done < free_travel && o.peck_early_held > 0.0 &&
-                error_vec.z() - error_start.z() > o.peck_early_held) {
+            // Check total Z held-back unconditionally (not only while s_done < free_travel): if the peg touches a
+            // board that sits higher than vision expects right around s_done == free_travel, f_mean and ez_check get
+            // initialised while already pressed on the board; this catch still reports a clean contact before
+            // posture_max_error (1.5 mm) aborts the descent.
+            if (o.peck_early_held > 0.0 && error_vec.z() - error_start.z() > o.peck_early_held) {
               out.contact = true;
               out.held = true;
               out.tip = tip_now;
@@ -2609,6 +2757,7 @@ int main(int argc, char** argv) {
           if (log_count < log.size()) {
             Sample sample{};
             sample.time = move_time;
+            sample.unix_time = unixNow();
             sample.phase = 98;
             sample.q = state.q;
             sample.dq = state.dq;
@@ -2931,7 +3080,38 @@ int main(int argc, char** argv) {
     int inserts = 0;
     // tilt-slide: built before the robot moves (it checks its options).
     if (tilt_mode) {
-      tilt = std::make_unique<tilt_slide::TiltSlide>(o.tilt, start_p, start_rotation);
+      tilt_slide::Config tilt_config = o.tilt;
+      if (o.has_hole_tcp) {
+        // The given hole / located xy are for the hole_tcp tip; this run's tip is (tcp - hole_tcp) from it in the
+        // hand frame (= the EE frame's axes). --start-above-hole needs no shift (the start tip is this run's TCP).
+        const Eigen::Vector3d tcp(o.peg_axis_x, o.peg_axis_y, o.peg_tip_z);
+        const Eigen::Vector2d shift = (start_rotation * (tcp - o.hole_tcp)).head<2>();
+        if (tilt_config.has_hole_xy) {
+          tilt_config.hole_xy += shift;
+        }
+        if (tilt_config.has_located_xy) {
+          tilt_config.located_xy += shift;
+        }
+        std::cout << "--hole-tcp: hole / located xy shifted by (" << shift.x() * 1e3 << ", " << shift.y() * 1e3
+                  << ") mm (this TCP minus the targets' tip, " << (tcp - o.hole_tcp).transpose() * 1e3
+                  << " mm in the hand frame)" << std::endl;
+        if (trial) {
+          trial->setHoleShift(shift);
+        }
+      }
+      tilt = std::make_unique<tilt_slide::TiltSlide>(tilt_config, start_p, start_rotation);
+    }
+    // --contact-mode: the episode's controller at the real start (the lead check, header.json).
+    contact::ContactRobot* contact_robot = nullptr;
+    if (trial) {
+      contact_robot = &trial->makeRobot(*tilt);
+      std::cout << "contact episode: lead " << contact_robot->leadLocal().transpose() * 1e3 << " mm (P), "
+                << contact_robot->leadMismatch() * 1e3 << " mm from the closest sim lead; hole length along d "
+                << contact_robot->holeLengthD() * 1e3 << " mm" << (trial->logging() ? "; trial " + trial->dir() : "")
+                << std::endl;
+      for (const std::string& w : trial->warnings()) {
+        std::cout << "WARNING: " << w << std::endl;
+      }
     }
     std::unique_ptr<policy::PolicyEpisode> episode;
     if (policy_mode) {
@@ -2988,8 +3168,11 @@ int main(int argc, char** argv) {
       Eigen::Vector3d p_d;
       Eigen::Matrix3d rotation_d;
       Vector6d twist_d = Vector6d::Zero();
+      Vector6d stiffness_now = o.stiffness;
+      Eigen::Vector3d feed_forward = Eigen::Vector3d::Zero();
       double force = 0.0;  // N along base -z
       int guard = 0;
+      const contact::CycleCommand* contact_cmd = nullptr;
       const auto compute_start = std::chrono::steady_clock::now();
       if (level_mode) {
         const double s = std::min(1.0, time / level_duration);
@@ -3010,7 +3193,13 @@ int main(int argc, char** argv) {
         policy_step = command.step;
         tilt_finished = command.finished;
       } else if (tilt_mode) {
-        const tilt_slide::Command command = tilt->step(dt, p, transform.linear(), twist, ownWrench(state)(2));
+        const Vector6d own = ownWrench(state);
+        // The contact episode first (it may end the episode: tilt_slide's step then already releases).
+        if (contact_robot) {
+          tilt->observeWrench(own);
+          contact_cmd = &contact_robot->cycle(*tilt, time, p, transform.linear(), twist, own);
+        }
+        const tilt_slide::Command command = tilt->step(dt, p, transform.linear(), twist, own(2));
         p_d = command.p_d;
         rotation_d = command.rotation_d;
         twist_d = command.twist_d;
@@ -3018,6 +3207,16 @@ int main(int argc, char** argv) {
         tilt_phase = command.phase;
         tilt_line = command.line;
         tilt_finished = command.finished;
+        if (contact_cmd && contact_cmd->active) {  // rl_io_spec §4 step 8: held for the 66 ms step, twist_d 0
+          p_d = contact_cmd->p_d;
+          rotation_d = contact_cmd->rotation_d;
+          twist_d.setZero();
+          force = tilt->biasPress();  // the bias press stays under the episode's feed-forward (§4)
+          stiffness_now = contact_cmd->stiffness;
+        }
+        if (contact_cmd) {
+          feed_forward = contact_cmd->feed_forward;  // the episode's, or its x / y ramp after the end
+        }
       } else if (phase == kFollow) {
         traj_time += dt;
         while (index + 1 < trajectory.size() && trajectory[index + 1].t <= traj_time) {
@@ -3162,7 +3361,13 @@ int main(int argc, char** argv) {
       if (twist.head<3>().norm() > o.max_tip_speed) {
         fail("tip speed " + std::to_string(twist.head<3>().norm()) + " m/s above --max-tip-speed");
       }
-      const bool upright_rot = tilt_mode && tilt_phase == tilt_slide::kUpright && o.max_upright_rot_speed > 0.0;
+      const bool contact_upright_or_press =
+          (contact_cmd && contact_cmd->active &&
+           (contact_cmd->prim_phase == contact::kUpright || contact_cmd->prim_phase == contact::kPress)) ||
+          (contact_robot && contact_robot->begun() && tilt_phase == tilt_slide::kRelease);
+      const bool upright_rot =
+          tilt_mode && o.max_upright_rot_speed > 0.0 &&
+          (tilt_phase == tilt_slide::kUpright || contact_upright_or_press);
       const double rot_limit = upright_rot ? std::max(o.max_rot_speed, o.max_upright_rot_speed) : o.max_rot_speed;
       if (twist.tail<3>().norm() > rot_limit) {
         fail("rotation speed " + std::to_string(twist.tail<3>().norm()) + " rad/s above " +
@@ -3172,19 +3377,25 @@ int main(int argc, char** argv) {
         fail("joint speed " + std::to_string(dq.cwiseAbs().maxCoeff()) + " rad/s above --max-joint-speed");
       }
 
-      Vector6d wrench;
+      // The impedance at the compliance centre, its wrench back at the tip; the press stays at the tip.
+      const ComplianceShift cs = complianceShift(o.compliance_z, transform.linear(), rotation_d);
+      const Matrix6d task_inertia_c = cs.a_inv.transpose() * task_inertia * cs.a_inv;
+      const Vector6d error_c = centreError(cs, error);
+      const Vector6d twist_error_c = centreTwistError(cs, twist, twist_d);
+      Vector6d wrench_c;
       if (o.law == "accel") {
         const Vector6d damping = 2.0 * o.damping_ratio * o.accel_gains.array().sqrt();
-        wrench = task_inertia * (-o.accel_gains.cwiseProduct(error) -
-                                 damping.cwiseProduct(twist - twist_d));
+        wrench_c = task_inertia_c * (-o.accel_gains.cwiseProduct(error_c) - damping.cwiseProduct(twist_error_c));
       } else {
-        Vector6d scaled = error;
+        Vector6d scaled = error_c;
         scaled.tail<3>() *= 2.0;
         const Vector6d damping =
-            2.0 * o.damping_ratio * (o.stiffness.cwiseProduct(task_inertia.diagonal())).array().sqrt();
-        wrench = -o.stiffness.cwiseProduct(scaled) - damping.cwiseProduct(twist - twist_d);
+            2.0 * o.damping_ratio * (stiffness_now.cwiseProduct(task_inertia_c.diagonal())).array().sqrt();
+        wrench_c = -stiffness_now.cwiseProduct(scaled) - damping.cwiseProduct(twist_error_c);
       }
+      Vector6d wrench = cs.a.transpose() * wrench_c;
       wrench(2) -= force;
+      wrench.head<3>() += feed_forward;
 
       Vector7d tau_d = jacobian.transpose() * wrench + coriolis;
       const Eigen::Matrix<double, 7, 6> jacobian_bar = mass_inverse * jacobian.transpose() * task_inertia;
@@ -3198,6 +3409,7 @@ int main(int argc, char** argv) {
       {
         Sample sample{};
         sample.time = time;
+        sample.unix_time = unixNow();
         sample.traj_time = traj_time;
         sample.phase = (tilt_mode || policy_mode || sign_mode) ? tilt_phase : phase;
         sample.segment = tilt_mode ? tilt_line : policy_mode ? policy_step : scripted ? 0 : trajectory[index].segment;
@@ -3215,6 +3427,17 @@ int main(int argc, char** argv) {
         Eigen::Map<Eigen::Vector3d>(sample.r_d.data()) =
             vectorFromRotation(rotation_d * start_rotation.transpose());
         Eigen::Map<Vector6d>(sample.f_ext.data()) = ownWrench(state);
+        if (contact_robot) {
+          contact::ContactSample& c = sample.contact;
+          c.rl_tick = contact_cmd ? contact_cmd->rl_tick : -1;
+          c.prim_phase = contact_cmd ? contact_cmd->prim_phase : -1;
+          Eigen::Map<Vector6d>(c.k_d.data()) = stiffness_now;
+          Eigen::Map<Eigen::Vector3d>(c.ff.data()) = feed_forward - force * Eigen::Vector3d::UnitZ();
+          Eigen::Map<Vector6d>(c.twist_d.data()) = twist_d;
+          c.depth = contact_robot->begun() ? contact_robot->handoff().board_top_z - p.z() : std::nan("");
+          c.fault = contact_cmd ? contact_cmd->fault : 0;
+          c.compute_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - compute_start).count();
+        }
         log[log_count++] = sample;
       }
 
@@ -3222,6 +3445,7 @@ int main(int argc, char** argv) {
       Eigen::Map<Vector7d>(tau_array.data()) = tau_d;
       max_compute_us = std::max(max_compute_us, std::chrono::duration<double, std::micro>(
                                                     std::chrono::steady_clock::now() - compute_start).count());
+      run_max_compute_us = max_compute_us;
       if (scripted ? tilt_finished : (phase == kHold && phase_time > 1.0)) {
         return franka::MotionFinished(franka::Torques(tau_array));
       }
@@ -3322,10 +3546,12 @@ int main(int argc, char** argv) {
     }
     writeLog(log_path, log, log_count);
     writeResult(result_path, tilt.get(), stage, "", result_start, result_end);
+    writeTrial(trial.get(), log, log_count, stage, "", tilt.get(), run_max_compute_us);
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << std::endl;
     writeLog(log_path, log, log_count);
     writeResult(result_path, tilt.get(), stage, ex.what(), result_start, result_end);
+    writeTrial(trial.get(), log, log_count, stage, ex.what(), tilt.get(), run_max_compute_us);
     return 1;
   }
   return 0;

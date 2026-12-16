@@ -49,7 +49,7 @@ def _dry_run(tmp_path, monkeypatch, hole):
 
 
 @pytest.mark.parametrize("hole,points", [("rectangle_c0p2mm", "0"), ("rectangle_c0p03mm", "0"),
-                                         ("rectangle_c1mm", "1"), ("rectangle_c3mm", "1")])
+                                         ("rectangle_c1mm", "1"), ("rectangle_c3mm", "7")])
 def test_tight_holes_get_no_plunge_point(tmp_path, monkeypatch, hole, points):
     argv = _dry_run(tmp_path, monkeypatch, hole)
     last = len(argv) - 1 - argv[::-1].index("--peck-max-points")   # the last one wins (peck_options has 60)

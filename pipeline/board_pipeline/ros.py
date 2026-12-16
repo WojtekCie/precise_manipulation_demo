@@ -87,9 +87,13 @@ def run(cfg: Config, argv: list[str], *, own: Path | None = None,
         command.append("-i")
     command += [cfg["docker"]["container"], "bash", "-c", inner]
     print("  $ " + shlex.join(argv), flush=True)
+    from board_pipeline import timeline
+    timeline.event("ros_command_start", argv=argv)
+    result = None
     try:
         result = subprocess.run(command, input=stdin, text=True)
     finally:
+        timeline.event("ros_command_end", argv=argv, exit_code=None if result is None else result.returncode)
         if own is not None:
             reclaim(cfg, own)
     if result.returncode != 0:

@@ -301,11 +301,9 @@ def test_attempts_csv_and_status_metrics(setup, capsys):
 def test_no_board_correction_holes_setting(setup):
     session, robot = setup(shapes=("round", "l_shape"), rounds=1)
     campaign.cmd_run(session, SimpleNamespace(dry_run=False, max_inserts=None), None)
+    # 2026-12-03: the l_shape_c3mm workaround is gone (uncorrected, its plunge landed 1.6 mm off on the rim)
     by_hole = {a.hole: a.no_board_correction for a in robot.insert_args}
-    assert by_hole["l_shape_c3mm"] is True
-    for h, flag in by_hole.items():
-        if h != "l_shape_c3mm":
-            assert flag is False, f"expected no_board_correction=False for {h}"
+    assert by_hole and all(flag is False for flag in by_hole.values()), by_hole
 
 
 def test_the_gripper_is_rehomed_after_each_completed_board(setup):
@@ -379,3 +377,45 @@ def test_tries_counts_lines_and_migrates_header(tmp_path, monkeypatch):
     c.log_result(None, {"time": "t2", "round": 2, "shape": "round", "tries": 2})
     rows = list(__import__("csv").DictReader((tmp_path / "results.csv").open()))
     assert [r["tries"] for r in rows] == ["", "2"] and rows[0]["run"] == "r1"
+
+
+def test_campaign_seed_clearances_restored_each_round(tmp_path, monkeypatch):
+    monkeypatch.setattr(insert, "start_launch", lambda c, s: None)
+    monkeypatch.setattr(insert, "launch_kept_stopped", lambda c, s: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(insert, "launch_running", lambda c, s: False)
+    monkeypatch.setattr(insert, "lift", lambda *a, **k: True)
+    monkeypatch.setattr(insert, "robot_program", lambda *a, **k: 0)
+    monkeypatch.setattr(insert, "gripper_state", lambda c, s: {"width": 0.08, "grasped": False})
+
+    session_dir = tmp_path / "session"
+    session = SimpleNamespace(path=session_dir, cfg=Config.template(), name="seed_test")
+    robot = FakeRobot(tmp_path, record_found=True)
+    monkeypatch.setattr(insert, "run", robot.insert)
+    monkeypatch.setattr(extract, "run", robot.extract)
+
+    # Pre-campaign found_holes.yaml: duplicate c3mm entry + c0p2mm entry
+    holefit.record_found(session_dir, "round_c3mm", [0.38, 0.14], {"xy": [0.381, 0.139], "sigma_m": 1e-4, "source": "old"}, "sha", "r_old")
+    holefit.record_found(session_dir, "round_c0p2mm", [0.49, 0.14], {"xy": [0.491, 0.139], "sigma_m": 1e-3, "source": "tip"}, "sha", "r_02")
+    holefit.record_found(session_dir, "round_c3mm", [0.38, 0.14], {"xy": [0.382, 0.138], "sigma_m": 1e-4, "source": "new"}, "sha", "r_new")
+
+    campaign.cmd_start(session, SimpleNamespace(
+        rounds=2, shapes=["round"], clearances=["c1mm", "c0p2mm"], seed_clearances=["c3mm"], fresh=True,
+    ))
+
+    # extract_found_holes.yaml keeps all 3 pre-campaign entries; seed_found_holes & round 1 insert found_holes keep only latest c3mm
+    ext_entries = yaml.safe_load((session_dir / "campaign" / campaign.EXTRACT_FOUND_FILE).read_text())["holes"]
+    seed_entries = yaml.safe_load((session_dir / "campaign" / campaign.SEED_FOUND_FILE).read_text())["holes"]
+    r1_entries = holefit.load_found(session_dir)
+    assert len(ext_entries) == 3
+    assert [(e["hole"], e["run"]) for e in seed_entries] == [("round_c3mm", "r_new")]
+    assert [(e["hole"], e["run"]) for e in r1_entries] == [("round_c3mm", "r_new")]
+
+    campaign.cmd_run(session, SimpleNamespace(dry_run=False, max_inserts=None), None)
+    # Round 1: round_c1mm saw count 1 (seed), round_c0p2mm saw count 2 (seed + c1mm);
+    # Round 2: round_c1mm reset back to count 1 (seed only, not round 1's 1mm/0.2mm entries)
+    assert robot.found_counts_at_insert == [
+        ("round_c1mm", 1),
+        ("round_c0p2mm", 2),
+        ("round_c1mm", 1),
+        ("round_c0p2mm", 2),
+    ]

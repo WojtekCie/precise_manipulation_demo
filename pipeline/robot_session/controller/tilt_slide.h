@@ -394,16 +394,25 @@ struct Config {
   // 2026-11-05 ~4 N up at the board) is cancelled by a feed-forward press, ramped in 0.5 s, kept to the end.
   double force_sign = 0.0;  // from peg_search force-sign; must be +-1
   double max_bias = 8.0;  // N
+  // Contact episode (D3, docs/rl_io_spec.md v2 §2): at the dip (kSlide -> kFunnel) the peg goes to the contact episode
+  // (contact_robot.h: B3d, B1-2stage or the RL policy) instead of this file's funnel, upright and hold: kContact until
+  // endContact() (success: release and done; timeout / fault: release, lift to the start height and done, or with
+  // handback the search's hold / next line). Before each line's descent, a 3-axis free-air tare (rl_io_spec §3):
+  // tare3_hold s still at the tilt, the wrench's mean (observeWrench()) over its last tare3_window s.
+  bool contact_handoff = false;
+  double tare3_hold = 0.5;  // s
+  double tare3_window = 0.3;  // s
 };
 
 enum Phase {
   kMove = 10, kTilt, kDescend, kPress, kSettle, kPreload, kSlide, kUpright, kHold, kRelease, kLift, kDone, kTare,
-  kSpiral, kRetry, kFunnel, kPlunge
+  kSpiral, kRetry, kFunnel, kPlunge, kContact
 };
-enum Outcome { kRunning = 0, kInserted, kMissed, kShallow, kJammed };
+// kTimeout, kFault: a contact episode's (endContact).
+enum Outcome { kRunning = 0, kInserted, kMissed, kShallow, kJammed, kTimeout, kFault };
 
 inline const char* outcomeName(int outcome) {
-  static const char* names[] = {"running", "inserted", "missed", "shallow", "jammed"};
+  static const char* names[] = {"running", "inserted", "missed", "shallow", "jammed", "timeout", "fault"};
   return names[outcome];
 }
 
@@ -544,6 +553,10 @@ class TiltSlide {
                                "amplitude in [0, 1.5] deg, positive frequency, stall and ramp; sweep range in [0, 10] "
                                "deg, positive eps, settle and time; yaw rate in (0, 10] deg/s, positive deadband, lead, "
                                "torque and yaw stiffness (peg_search sets it from --stiffness)");
+    }
+    if (c_.contact_handoff && (!(c_.tare3_hold > 0.0) || !(c_.tare3_window > 0.0) || c_.tare3_window > c_.tare3_hold ||
+                               plunges())) {
+      throw std::runtime_error("tilt-slide: the contact handoff needs 0 < tare3_window <= tare3_hold and no --plunge");
     }
     const double angle = c_.slide_dir_deg * M_PI / 180.0;
     d_ = Eigen::Vector3d(std::cos(angle), std::sin(angle), 0.0);
@@ -746,7 +759,24 @@ class TiltSlide {
       case kTilt: {
         phi_d_ = std::min(tilt(), phi_d_ + c_.tilt_rate * dt);
         // The descent's references (z lag, force) need the bias press and the start's tilt settled.
-        if (phi_d_ >= tilt() && tilt_correction_.norm() == 0.0 && time_ - bias_start_ >= bias_ramp_) {
+        const bool ready = phi_d_ >= tilt() && tilt_correction_.norm() == 0.0 && time_ - bias_start_ >= bias_ramp_;
+        const bool tare3 = c_.contact_handoff && !probing();  // the 3-axis free-air tare before a line's descent
+        if (ready && tare3) {
+          tare3_time_ += dt;
+          if (tare3_time_ > c_.tare3_hold - c_.tare3_window) {
+            tare3_sum_ += wrench_.head<3>();
+            ++tare3_count_;
+          }
+        }
+        if (ready && (!tare3 || tare3_time_ >= c_.tare3_hold)) {
+          if (tare3) {
+            tare3_ = tare3_sum_ / std::max(1, tare3_count_);
+            tare3_done_ = true;
+            ++tare3s_;
+            tare3_sum_.setZero();
+            tare3_count_ = 0;
+            tare3_time_ = 0.0;
+          }
           // Static z offset (a load model error / z stiffness, stiction), only with the tip above the target: a tip
           // sagged below it (joint friction after a sideways move) reads as a growing lag while the target comes
           // down to it, and that is not the board (robot 2026-11-21: 5.9 mm sag, "contact" 1.8 mm above the board).
@@ -887,6 +917,14 @@ class TiltSlide {
           dipped_ = true;
           dip_lead_ = lead;
         }
+        if (phase_ == kSlide && dip > c_.dip_depth && c_.contact_handoff) {  // the contact episode takes over
+          handoff_pending_ = true;
+          handoff_cmd_set_ = false;
+          ++handoffs_;
+          enter(kContact);
+          history_.clear();
+          break;
+        }
         if ((phase_ == kSlide && dip > c_.dip_depth) || (phase_ == kFunnel && dip < c_.lost_depth)) {
           enter(phase_ == kSlide ? kFunnel : kSlide);  // over the hole; back on the board
           history_.clear();
@@ -1010,6 +1048,10 @@ class TiltSlide {
         }
         break;
       }
+      case kContact: {
+        goal_ = p_d_;  // held (peg_search runs the contact episode's command)
+        break;
+      }
       case kRelease: {
         force_ = release_force_ * std::max(0.0, 1.0 - phase_time_ / c_.release_time);
         if (phase_time_ >= c_.release_time + 0.2 && probe_release_) {
@@ -1035,8 +1077,9 @@ class TiltSlide {
                                     (located_ && !(c_.spiral ? spiral_done_ : ring_ + 1 >= locatedLines()));
           const bool offsets_done = !c_.line_offsets.empty() && !located_next &&
                                     offset_index_ + (located_ ? 0 : 1) >= c_.line_offsets.size();
-          const bool last = outcome == kInserted || line_ + 1 >= c_.lines || (spiral_done_ && !located_) || offsets_done;
-          if (last && outcome != kInserted && c_.lift_at_end && !returning_) {
+          const bool last = outcome == kInserted || line_ + 1 >= c_.lines || (spiral_done_ && !located_) || offsets_done ||
+                            contact_end_;
+          if (last && outcome != kInserted && (c_.lift_at_end || contact_end_) && !returning_) {
             origin_ = Eigen::Vector3d(p_d_.x(), p_d_.y(), base_.z());  // up to the start height, done
             returning_ = true;
             enter(kLift);
@@ -1125,7 +1168,61 @@ class TiltSlide {
     command.phase = phase_;
     command.line = line_;
     command.finished = phase_ == kDone && phase_time_ >= 1.0;
+    if (handoff_pending_ && !handoff_cmd_set_) {  // the search's last command (the dip's cycle)
+      handoff_cmd_ = command;
+      handoff_cmd_set_ = true;
+    }
     return command;
+  }
+
+  // Contact episode (Config::contact_handoff). The wrench (peg_search ownWrench, base frame) of this cycle, before step().
+  void observeWrench(const Vector6d& wrench) { wrench_ = wrench; }
+  // The episode took over at the dip (kContact) and has not ended yet.
+  bool handoffPending() const { return handoff_pending_ && phase_ == kContact; }
+  const Command& handoffCommand() const { return handoff_cmd_; }  // the search's command at the dip
+  // The lead point's offset from the tip, base frame, at the upright orientation (rotation_d * upright^T of it: the
+  // commanded one).
+  Eigen::Vector3d leadOffsetUpright() const { return c_.peg_radius * d_ + c_.lead_across * a_; }
+  const Eigen::Matrix3d& upright() const { return upright_; }
+  // The commanded orientation without its tilt and tilt correction: the yaw target only.
+  Eigen::Matrix3d untiltedTarget() const { return Eigen::AngleAxisd(yaw_d_, upright_.col(2)).toRotationMatrix() * upright_; }
+  double tiltTarget() const { return phi_d_; }  // rad, the slide's tilt
+  const Eigen::Vector3d& acrossDir() const { return a_; }
+  bool tare3Done() const { return tare3_done_; }
+  const Eigen::Vector3d& tare3() const { return tare3_; }  // N, the last 3-axis free-air tare (base frame)
+  int tare3s() const { return tare3s_; }
+  int handoffs() const { return handoffs_; }
+  // The episode's end (rl_io_spec §7): the target onto the measured pose (no jump), the press from `press` (N down)
+  // released, then success (kInserted): done; kTimeout / kFault: lift to the start height and done; handback (timeout
+  // only): this file's hold if the tip is in the hole, else the next line.
+  void endContact(Outcome result, const Eigen::Vector3d& p, const Eigen::Matrix3d& rotation, double press, bool handback) {
+    if (phase_ != kContact) {
+      throw std::runtime_error("tilt-slide: endContact() outside a contact episode");
+    }
+    if (result != kInserted && result != kTimeout && result != kFault) {
+      throw std::runtime_error("tilt-slide: endContact() takes inserted, timeout or fault");
+    }
+    Eigen::Vector3d tilt_now;
+    double yaw_now;
+    measure(rotation, &tilt_now, &yaw_now);
+    p_d_ = goal_ = p;
+    phi_d_ = 0.0;
+    tilt_correction_ = tilt_now;
+    yaw_d_ = yaw_now;
+    follow_dz_ = 0.0;
+    wiggle_.setZero();
+    force_ = std::max(0.0, press);
+    handoff_pending_ = false;
+    if (handback && result == kTimeout) {
+      if (have_board_ && p.z() < board_tip_z_ - c_.jam_depth) {
+        startHold(p, yaw_now);
+      } else {
+        finishLine(kShallow);
+      }
+      return;
+    }
+    contact_end_ = true;
+    finishLine(result);
   }
 
   int retries() const { return retries_; }  // of the last hold
@@ -1136,6 +1233,9 @@ class TiltSlide {
   double boardZ() const { return board_z_; }  // the board plane under the lead (this step)
   double boardTipZ() const { return board_tip_z_; }  // ... under the tip
   double bias() const { return bias_; }  // N, the bias press (from the tare on)
+  double biasPress() const {  // N, the bias press as commanded now (ramped in from the tare)
+    return tared_ ? bias_ * std::min(1.0, (time_ - bias_start_) / bias_ramp_) : 0.0;
+  }
   double yawTarget() const { return yaw_d_; }  // rad about the upright axis from the start yaw
   int wiggles() const { return wiggles_; }  // of the run
   int locates() const { return locates_; }  // located searches started (after a jam), of the run
@@ -1530,6 +1630,15 @@ class TiltSlide {
   double f_start_ = 0.0;  // f_ext_z when the descent started  // tip height when the descent detected the board
   double lifted_ = 0.0;  // time in kLift with the target at the lift height
   int line_ = 0;
+  // Contact episode (Config::contact_handoff).
+  Vector6d wrench_ = Vector6d::Zero();
+  bool handoff_pending_ = false, handoff_cmd_set_ = false, contact_end_ = false;
+  Command handoff_cmd_{};
+  int handoffs_ = 0;
+  double tare3_time_ = 0.0;
+  Eigen::Vector3d tare3_sum_ = Eigen::Vector3d::Zero(), tare3_ = Eigen::Vector3d::Zero();
+  int tare3_count_ = 0, tare3s_ = 0;
+  bool tare3_done_ = false;
   Phase phase_ = kTilt;
   std::deque<Sample> history_;
   std::vector<int> outcomes_;

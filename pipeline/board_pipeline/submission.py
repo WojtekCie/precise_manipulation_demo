@@ -25,6 +25,8 @@ from __future__ import annotations
 import contextlib
 import csv
 import datetime
+import json
+import math
 import shlex
 import shutil
 import subprocess
@@ -32,14 +34,16 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import yaml
 
-from board_pipeline import campaign, extract, holefit, insert, ros
+from board_pipeline import campaign, extract, holefit, insert, ros, timeline
 from board_pipeline.config import Config, PipelineError, load_yaml
+from board_pipeline.session import BOARD_POSE
 
 RESULT_FIELDS = [
     "time", "round", "shape", "hole", "role", "ok", "mnet_status",
-    "method_succeeded", "attempts", "retries", "duration_s", "run", "note", "tries",
+    "method_succeeded", "attempts", "retries", "duration_s", "run", "note", "tries", "unix_time",
 ]
 
 
@@ -76,21 +80,39 @@ def feeder_hole_name(shape: str) -> str:
     return f"feeder_{shape}"
 
 
-def holes_with_feeder(session_cfg: Config, sub_cfg: dict | None = None) -> dict:
-    """Board holes from holes.yaml plus virtual `feeder_<shape>` entries from submission.feeder."""
+def holes_with_feeder(session_cfg: Config, sub_cfg: dict | None = None, session=None) -> dict:
+    """Board holes from holes.yaml plus virtual `feeder_<shape>` entries from submission.feeder.
+    Feeder entries with `frame: base` are converted into the session's current board frame automatically."""
     holes = dict(load_yaml(session_cfg.path(session_cfg["holes"]))["holes"])
     sub = sub_cfg if sub_cfg is not None else settings(session_cfg)
     feeder = sub.get("feeder") or {}
+    board_inv = None
+    if session is not None:
+        bp = Path(session.path) / BOARD_POSE
+        if bp.exists():
+            board_inv = np.linalg.inv(np.asarray(json.loads(bp.read_text())["T_base_board"], float))
     for shape, entry in feeder.items():
         if not isinstance(entry, dict):
             continue
+        x_m, y_m = float(entry["x_m"]), float(entry["y_m"])
+        z_m = float(entry.get("z_m", 0.025))
+        yaw_deg = float(entry.get("yaw_deg", 0.0))
+        if str(entry.get("frame", "board")).lower() == "base" and board_inv is not None:
+            rad = math.radians(yaw_deg)
+            T_base = np.eye(4)
+            T_base[0, 0], T_base[0, 1] = math.cos(rad), -math.sin(rad)
+            T_base[1, 0], T_base[1, 1] = math.sin(rad), math.cos(rad)
+            T_base[:3, 3] = [x_m, y_m, z_m]
+            T_board = board_inv @ T_base
+            x_m, y_m, z_m = float(T_board[0, 3]), float(T_board[1, 3]), float(T_board[2, 3])
+            yaw_deg = math.degrees(math.atan2(T_board[1, 0], T_board[0, 0]))
         holes[feeder_hole_name(shape)] = {
             "shape": shape,
             "clearance_mm": float(entry.get("clearance_mm", 1.0)),
-            "x_m": float(entry["x_m"]),
-            "y_m": float(entry["y_m"]),
-            "z_m": float(entry.get("z_m", 0.025)),
-            "yaw_deg": float(entry.get("yaw_deg", 0.0)),
+            "x_m": x_m,
+            "y_m": y_m,
+            "z_m": z_m,
+            "yaw_deg": yaw_deg,
             "feeder": True,
             "placeholder": bool(entry.get("placeholder", False)),
         }
@@ -103,18 +125,36 @@ def placeholder_shapes(sub_cfg: dict, shapes: list[str]) -> list[str]:
 
 
 def log_result(session, row: dict) -> None:
+    """One row of results.csv; unix_time (when the row was written) is filled in. A results.csv started before a
+    column existed keeps its own header (the new column is left out of its rows)."""
     path = _dir(session) / "results.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
-    new = not path.exists()
+    row = {**row, "unix_time": row.get("unix_time") or f"{timeline.now():.3f}"}
+    timeline.event("result", **{k: row.get(k, "") for k in RESULT_FIELDS if k != "unix_time"})
+    new = not path.exists() or path.stat().st_size == 0
+    fields = RESULT_FIELDS
+    if not new:
+        with path.open(newline="") as f:
+            fields = next(csv.reader(f), None) or RESULT_FIELDS
     with path.open("a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=RESULT_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if new:
             writer.writeheader()
-        writer.writerow({k: row.get(k, "") for k in RESULT_FIELDS})
+        writer.writerow({k: row.get(k, "") for k in fields})
 
 
 def mnet_trigger(session_cfg: Config, status: str, sub_cfg: dict | None = None,
                  disabled: bool = False) -> tuple[bool, str]:
+    """_mnet_trigger, with the call's start and result on the open timeline (mnet-client's own recording marks the
+    same moment, so these sync the replay with ManipulationNet's video)."""
+    timeline.event("mnet_trigger_start", status=status, disabled=disabled)
+    ok, detail = _mnet_trigger(session_cfg, status, sub_cfg, disabled)
+    timeline.event("mnet_trigger_end", status=status, ok=ok, detail=detail)
+    return ok, detail
+
+
+def _mnet_trigger(session_cfg: Config, status: str, sub_cfg: dict | None = None,
+                  disabled: bool = False) -> tuple[bool, str]:
     """Call ManipulationNet's finished/skipped Trigger ROS service.
 
     status: "finished" or "skipped".
@@ -132,15 +172,23 @@ def mnet_trigger(session_cfg: Config, status: str, sub_cfg: dict | None = None,
         print(f"mnet ({status}): disabled — skipped call to {service}", flush=True)
         return True, "disabled"
     ssh_host = mnet.get("ssh_host")
+    docker_container = mnet.get("docker_container")
     if mode == "ros2":
         domain = mnet.get("ros_domain_id")
         env_prefix = f"ROS_DOMAIN_ID={int(domain)} " if domain is not None else ""
-        remote_cmd = f"{env_prefix}ros2 service call {shlex.quote(service)} std_srvs/srv/Trigger '{{}}'"
+        ros2_setup = str(mnet.get("ros2_setup") or "/opt/ros/humble/setup.bash")
+        call_cmd = f"{env_prefix}ros2 service call {shlex.quote(service)} std_srvs/srv/Trigger '{{}}'"
+        if docker_container:
+            inner = f"source {shlex.quote(ros2_setup)} && {call_cmd}"
+            remote_cmd = f"docker exec {shlex.quote(str(docker_container))} bash -c {shlex.quote(inner)}"
+        else:
+            remote_cmd = call_cmd
         if ssh_host:
             cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", str(ssh_host), remote_cmd]
         else:
             cmd = ["bash", "-lc", remote_cmd]
-        print(f"mnet ({status}): calling {service} via ros2" + (f" on {ssh_host}" if ssh_host else ""), flush=True)
+        where = (f" on {ssh_host}" if ssh_host else "") + (f" ({docker_container})" if docker_container else "")
+        print(f"mnet ({status}): calling {service} via ros2{where}", flush=True)
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -229,14 +277,15 @@ def describe(state: dict) -> str:
             f"score {state.get('score', 0)}/{len(state['shapes']) * len(state['clearances'])}; pegs: {pegs}")
 
 
-def _insert_args(args, hole: str, park: bool = False, no_board_correction_holes=()) -> SimpleNamespace:
+def _insert_args(args, hole: str, park: bool = False, no_board_correction_holes=(),
+                 attempts: int | None = None, no_centre: bool = False) -> SimpleNamespace:
     return SimpleNamespace(
-        hole=hole, attempts=None, height=None, tip_from=None, turn=0.0,
+        hole=hole, attempts=attempts, height=None, tip_from=None, turn=0.0,
         no_joint_correction=False, slide_dir=None, pattern=None, search=None, method=None,
         touches=None,
         no_board_correction=bool(getattr(args, "no_board_correction", False)
                                  or hole in (no_board_correction_holes or ())),
-        no_centre=park, no_record=park, here=False, dry_run=False,
+        no_centre=park or no_centre, no_record=park, here=False, dry_run=False,
         corner_in=getattr(args, "corner_in", None),
     )
 
@@ -267,10 +316,28 @@ def _do_extract(session, sub: dict, holes: dict, probe_target, state: dict, shap
     state["pending"] = {"action": "extract", "shape": shape, "hole": hole}
     save_state(session, state)
     started = time.monotonic()
+    # Exclude empty feeder sockets from neighbor-clearance checks so already-picked pegs don't cap open_width.
+    occupied_feeders = {peg["at"] for peg in state["pegs"].values() if str(peg["at"]).startswith("feeder_")}
+    active_holes = {k: v for k, v in holes.items() if not v.get("feeder") or k == hole or k in occupied_feeders}
+    # Feeder pegs sit free on the tabletop (no 22 mm bore walls to hold them laterally during pull), so use stiff
+    # XY pull stiffness + faster pull speed + full taught open width (no circumcircle cap on taught collision-free poses).
+    ext_ov = None
+    if hole == feeder_hole_name(shape):
+        base_opts = list(extract.settings(cfg).get("options") or [])
+        ext_ov = {
+            "pull_stiffness": [1200, 1200, 4000, 150, 150, 20],
+            "pull_speed_mm_s": 20.0,
+            "neighbor_clearance_mm": 0.0,
+            "options": [*base_opts, "--extract-max-xy", "0.015"],
+        }
+    timeline.event("extract_start", shape=shape, hole=hole, here=here)
     outcome = extract.run(
         session, _extract_args(hole), probe_target, record=record, here=here,
-        restart_launch=not libfranka_travel, holes_override=holes, settings_override=ov,
+        restart_launch=not libfranka_travel, holes_override=active_holes,
+        settings_override=ov, extract_override=ext_ov,
     )
+    timeline.event("extract_end", shape=shape, hole=hole, ok=bool(outcome["ok"]), peg=outcome.get("peg"),
+                   run_dir=outcome.get("out"), error=outcome.get("error"))
     state["over"] = None
     if outcome["ok"] or outcome["peg"] == "hand":
         state["pegs"][shape] = {"at": "hand", "record": None}
@@ -290,21 +357,33 @@ def _do_extract(session, sub: dict, holes: dict, probe_target, state: dict, shap
 
 
 def _do_insert(session, args, sub: dict, holes: dict, probe_target, state: dict,
-               shape: str, hole: str, role: str) -> dict:
+               shape: str, hole: str, role: str, attempts: int | None = None,
+               multi_line_attempts: int | None = None) -> dict:
+    """One insert run. role: insert (the subtask's hole), park (back in the feeder socket), regrasp (a loose hole
+    of the same shape, extracted right after to re-seat the peg in the fingers; no centring). attempts: the tilt
+    search attempts (None: insert.attempts / corner_in_attempts); multi_line_attempts: the cap on attempts that are
+    given several lines (insert.multi_line_attempts). A regrasp hole was found earlier in the submission, so the board
+    correction (with the same-hole elbow correction) is always used there, no_board_correction_holes or not."""
     cfg = session.cfg
     ov = _insert_overrides(sub)
+    if multi_line_attempts is not None:
+        ov = {**ov, "multi_line_attempts": int(multi_line_attempts)}
     s = {**insert.settings(cfg), **ov}
     if s.get("travel", "libfranka") != "libfranka":
         insert.start_launch(cfg, s)
     state["pending"] = {"action": role, "shape": shape, "hole": hole}
     save_state(session, state)
     started = time.monotonic()
-    skip_corr = sub.get("no_board_correction_holes") or ()
+    skip_corr = () if role == "regrasp" else (sub.get("no_board_correction_holes") or ())
+    timeline.event("insert_start", shape=shape, hole=hole, role=role, attempts=attempts)
     outcome = insert.run(
-        session, _insert_args(args, hole, park=(role == "park"), no_board_correction_holes=skip_corr),
+        session, _insert_args(args, hole, park=(role == "park"), no_board_correction_holes=skip_corr,
+                              attempts=attempts, no_centre=(role == "regrasp")),
         probe_target, restart_launch=False, raise_on_fail=False,
         holes_override=holes, settings_override=ov,
     )
+    timeline.event("insert_end", shape=shape, hole=hole, role=role, inserted=bool(outcome["inserted"]),
+                   stopped=outcome["stopped"] or "", run_dir=outcome.get("out"))
     summary = outcome["summary"]
     stopped = outcome["stopped"] or ""
     if outcome["inserted"] and not stopped:
@@ -326,12 +405,86 @@ def _do_insert(session, args, sub: dict, holes: dict, probe_target, state: dict,
     }
 
 
+def retry_settings(sub: dict) -> dict:
+    """submission.retry with defaults: first_attempts tilt search attempts at the subtask's hole; if the peg is still
+    in the hand after them (and regrasp), insert it into the same shape's first free hole of regrasp_clearances (not
+    the subtask's own hole), extract it (the fingers close on it again, centred), and give the subtask's hole
+    second_attempts more. second_attempts 0 or regrasp false: no second try. The attempt counts are for single-line
+    attempts; an attempt given several lines (the grid's lines + room for jam searches: every grid attempt today)
+    counts as all of them, so each try (and the regrasp insert) is capped at multi_line_attempts of those (1: one
+    attempt, regrasp, one attempt; null: no cap)."""
+    r = dict(sub.get("retry") or {})
+    return {
+        "first_attempts": r.get("first_attempts", 3),
+        "regrasp": bool(r.get("regrasp", True)),
+        "regrasp_clearances": list(r.get("regrasp_clearances") or ["c3mm", "c1mm"]),
+        "second_attempts": int(r.get("second_attempts", 2)),
+        "multi_line_attempts": None if r.get("multi_line_attempts", 1) is None else int(r.get("multi_line_attempts", 1)),
+    }
+
+
+def regrasp_hole(retry: dict, shape: str, hole: str, holes: dict, state: dict) -> str | None:
+    """The hole the peg is re-seated in: the first of regrasp_clearances that exists, is not the subtask's hole and
+    holds no peg; None: none free."""
+    occupied = {peg["at"] for peg in state["pegs"].values()}
+    for clearance in retry["regrasp_clearances"]:
+        name = f"{shape}_{clearance}"
+        if name != hole and name in holes and name not in occupied:
+            return name
+    return None
+
+
+def _regrasp_and_retry(session, args, sub: dict, holes: dict, probe_target, state: dict, shape: str, hole: str,
+                       retry: dict, r_idx: int) -> dict | None:
+    """After a missed first try with the peg in the hand: re-seat it through a loose hole, then retry the subtask's
+    hole. Returns the retry's _do_insert outcome; None when no retry ran (no free hole, the regrasp insert missed:
+    the peg is still in the hand, or the extract failed: state's blocked says why and the peg stays in that hole)."""
+    rg_hole = regrasp_hole(retry, shape, hole, holes, state)
+    if rg_hole is None:
+        print(f"submission: no free {shape} hole of {retry['regrasp_clearances']} to regrasp in", flush=True)
+        return None
+    print(f"\nsubmission: {hole} not inserted on the first try; regrasping: insert into {rg_hole}, extract, then "
+          f"try {hole} again", flush=True)
+    timeline.event("regrasp_start", shape=shape, hole=hole, regrasp_hole=rg_hole)
+    rg = _do_insert(session, args, sub, holes, probe_target, state, shape, rg_hole, "regrasp",
+                    multi_line_attempts=retry["multi_line_attempts"])
+    log_result(session, {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "round": r_idx + 1, "shape": shape, "hole": rg_hole, "role": "regrasp",
+        "ok": int(state["pegs"][shape]["at"] == rg_hole), "mnet_status": "",
+        "method_succeeded": campaign._method_succeeded(rg["summary"], bool(rg["inserted"])),
+        "attempts": campaign._attempts(rg["summary"]), "retries": campaign._retries(rg["summary"]),
+        "tries": campaign.tries(rg["summary"]),
+        "duration_s": f"{rg['duration_s']:.1f}", "run": rg["run_name"], "note": rg["stopped"],
+    })
+    at = state["pegs"][shape]["at"]
+    if at == "unknown":
+        raise PipelineError(f"regrasp insert into {rg_hole}: {rg['stopped']}; where the {shape} peg is is unknown")
+    if at != rg_hole:
+        print(f"submission: regrasp insert into {rg_hole} missed; the peg is still in the hand", flush=True)
+        timeline.event("regrasp_end", shape=shape, hole=hole, regrasp_hole=rg_hole, ok=False, why="insert missed")
+        return None
+    ext = _do_extract(session, sub, holes, probe_target, state, shape)
+    if not ext["ok"]:
+        if ext["peg"] != "hole":
+            raise PipelineError(f"regrasp extract of {shape} from {rg_hole} failed ({ext['error']}); "
+                                f"peg is {ext['peg']}")
+        state["blocked"][shape] = f"regrasp extract failed from {rg_hole}: {ext['error']}"
+        save_state(session, state)
+        timeline.event("regrasp_end", shape=shape, hole=hole, regrasp_hole=rg_hole, ok=False, why="extract failed")
+        return None
+    timeline.event("regrasp_end", shape=shape, hole=hole, regrasp_hole=rg_hole, ok=True)
+    print(f"\nsubmission: regrasped; {hole} again", flush=True)
+    return _do_insert(session, args, sub, holes, probe_target, state, shape, hole, "insert",
+                      attempts=retry["second_attempts"], multi_line_attempts=retry["multi_line_attempts"])
+
+
 def cmd_start(session, args) -> None:
     if load_state(session) and not args.fresh:
         raise PipelineError("this session already has a submission (`pipeline submission status`); "
                             "--fresh starts over (existing results.csv / found_holes.yaml are archived)")
     sub = settings(session.cfg)
-    holes = holes_with_feeder(session.cfg, sub)
+    holes = holes_with_feeder(session.cfg, sub, session=session)
     state = new_state(holes, sub)
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     if args.fresh:
@@ -376,7 +529,7 @@ def cmd_run(session, args, probe_target) -> None:
         raise PipelineError(f"peg location unknown for {', '.join(unknown)}: "
                             "use `pipeline submission peg SHAPE --at LOC`")
     sub = settings(session.cfg)
-    holes = holes_with_feeder(session.cfg, sub)
+    holes = holes_with_feeder(session.cfg, sub, session=session)
     plan = _plan(state)
     phs = placeholder_shapes(sub, state["shapes"])
     if args.dry_run:
@@ -404,6 +557,12 @@ def cmd_run(session, args, probe_target) -> None:
         else contextlib.nullcontext()
     )
     run_t0 = time.monotonic()
+    with timeline.opened(_dir(session) / "timeline.jsonl", command="submission run", score=state.get("score", 0),
+                         round=state["round_index"] + 1, shape_index=state["shape_index"]):
+        _run_loop(session, args, probe_target, state, sub, holes, no_mnet, keep_stopped, run_t0)
+
+
+def _run_loop(session, args, probe_target, state, sub, holes, no_mnet, keep_stopped, run_t0) -> None:
     done = 0
     try:
         with keep_stopped:
@@ -416,6 +575,8 @@ def cmd_run(session, args, probe_target) -> None:
                 hole = f"{shape}_{state['clearances'][r_idx]}"
                 print(f"\n======== submission R{r_idx + 1}/4: {hole} (from {state['pegs'][shape]['at']}) ========",
                       flush=True)
+                timeline.event("subtask_start", round=r_idx + 1, shape=shape, hole=hole,
+                               peg_at=state["pegs"][shape]["at"])
 
                 if shape in state["blocked"]:
                     reason = state["blocked"][shape]
@@ -453,7 +614,43 @@ def cmd_run(session, args, probe_target) -> None:
                         done += 1
                         continue
 
-                out = _do_insert(session, args, sub, holes, probe_target, state, shape, hole, "insert")
+                retry = retry_settings(sub)
+                out = _do_insert(session, args, sub, holes, probe_target, state, shape, hole, "insert",
+                                 attempts=retry["first_attempts"],
+                                 multi_line_attempts=retry["multi_line_attempts"] if retry["regrasp"] else None)
+                if state["pegs"][shape]["at"] == "unknown":
+                    raise PipelineError(f"{hole}: {out['stopped']}; where the {shape} peg is is unknown")
+                missed = not (out["inserted"] and not out["stopped"])
+                if missed and state["pegs"][shape]["at"] == "hand" and retry["regrasp"] \
+                        and retry["second_attempts"] > 0:
+                    first = out
+                    log_result(session, {
+                        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                        "round": r_idx + 1, "shape": shape, "hole": hole, "role": "first_try",
+                        "ok": 0, "mnet_status": "",
+                        "method_succeeded": campaign._method_succeeded(first["summary"], False),
+                        "attempts": campaign._attempts(first["summary"]),
+                        "retries": campaign._retries(first["summary"]),
+                        "tries": campaign.tries(first["summary"]),
+                        "duration_s": f"{first['duration_s']:.1f}", "run": first["run_name"],
+                        "note": first["stopped"],
+                    })
+                    second = _regrasp_and_retry(session, args, sub, holes, probe_target, state, shape, hole,
+                                                retry, r_idx)
+                    if second is None and shape in state["blocked"]:
+                        # the regrasp extract failed: the peg stays in the regrasp hole, the shape is blocked
+                        _, mstat = mnet_trigger(session.cfg, "skipped", sub, disabled=no_mnet)
+                        log_result(session, {
+                            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "round": r_idx + 1, "shape": shape, "hole": hole, "role": "insert",
+                            "ok": 0, "mnet_status": f"skipped:{mstat}", "note": state["blocked"][shape],
+                        })
+                        _advance(state)
+                        save_state(session, state)
+                        done += 1
+                        continue
+                    if second is not None:
+                        out = second
                 summary = out["summary"]
                 at = state["pegs"][shape]["at"]
                 if at == "unknown":
@@ -514,7 +711,7 @@ def cmd_peg(session, args) -> None:
     if args.shape not in state["pegs"]:
         raise PipelineError(f"submission has no {args.shape} peg ({', '.join(state['pegs'])})")
     sub = settings(session.cfg)
-    holes = holes_with_feeder(session.cfg, sub)
+    holes = holes_with_feeder(session.cfg, sub, session=session)
     at = feeder_hole_name(args.shape) if args.at == "feeder" else args.at
     if at not in ("hand", "unknown") and (at not in holes or holes[at]["shape"] != args.shape):
         raise PipelineError(f"{args.at} is not a {args.shape} hole, feeder, hand, or unknown")

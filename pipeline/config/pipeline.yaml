@@ -164,6 +164,10 @@ insert:
   # Holes this tight or tighter get no plunge (0.2 and 0.03 mm; 2026-11-25: the plunge took 5 of 25 at 0.2 mm, each
   # miss ~8-10 s): the board touches only (peck --peck-max-points 0, at least one touch), then the tilt search.
   no_plunge_max_clearance_mm: 0.2
+  # Holes this loose or looser: a missed plunge goes on through up to plunge_grid_points points of the peck grid
+  # (1.7 mm apart, nearest first) before the tilt search (2026-12-03: l_shape_c3mm's single plunge landed on the rim).
+  plunge_grid_min_clearance_mm: 2.0
+  plunge_grid_points: 7
   touch_offset_m: 0.022
   # The board height model (board_pipeline/boardheight.py, 2026-11-23): every touch kept in
   # <session>/insert/board_heights.yaml; robot - vision height = a plane over the board + one offset per shape's grasp
@@ -178,12 +182,13 @@ insert:
   board_touches: 0
   board_height_min_runs: 2
   board_height_min_span_m: 0.04
+  board_max_off_m: 0.0045
   peck_min_clearance_mm: 2.0   # (not used: --method / method choose)
   peck_insert_depth_m: 0.010
   # Contact: peg_search's own wrench from the joint torque sensors (O_F_ext_hat_K read 0 while moving and jumped
   # when stopping, 2026-11-21: false contacts pulled the rectangle back out of its hole). Its ~15 N step when a
-  # descent starts settles within ~2 mm: hover 5 mm, the check after 3 mm. Held back: 0.6 mm (free air reaches 0.35).
-  peck_options: [--peck-spacing, "0.0017", --peck-radius, "0.006", --peck-hover, "0.005", --peck-speed, "0.005",
+  # descent starts settles within ~2 mm: hover 8 mm (tolerates up to +3.5 mm vision-low board offset), check after 3 mm.
+  peck_options: [--peck-spacing, "0.0017", --peck-radius, "0.006", --peck-hover, "0.008", --peck-speed, "0.005",
                  # 7 N: free descents peaked at 5.7 N, real board contacts 10-14 N (logs 2026-11-21); held back:
                  # the tip 0.6 mm above the command beyond its steady offset (contacts 0.64-0.67, free <= 0.35)
                  --peck-contact-force, "7", --peck-free-travel, "0.003", --peck-max-error, "0.0006",
@@ -396,6 +401,24 @@ insert:
   hand_travel_mm: 40.0
   # After a failed attempt the tip goes straight back to start_height_mm above the vision board (peg_search lift, up
   # or down), so every descent starts low: the free-air friction lag grows with its length (2026-11-21).
+  # D3 contact episode (b3d | b1_2stage | rl; null = original B0 tilt-slide).
+  contact_mode: null
+  contact_policy: policies/ft2_hd_520.txt
+  contact_max_clearance_mm: 1.0
+  contact_hold_clamp: true
+  contact_funnel_hold_across: true
+  contact_funnel_max_push_n: 12.0
+  contact_funnel_force_n: 0.0
+  contact_funnel_stall_fraction: 0.2
+  contact_funnel_stall_s: 0.25
+  contact_cmd_smooth_ms: 15.0
+  contact_wrench_window_ms: 50
+  contact_damping_ratio: 0.7
+  contact_corner_in: true
+  contact_on_timeout: retract
+  contact_abort_torque_nm: null
+  contact_abort_force_n: null
+  contact_options: []
 
 # pipeline extract (board_pipeline/extract.py, 2026-11-23): pull a peg out of a hole with the empty hand
 # (pipeline/robot_session peg_search extract). The fingers' README: the roof on the peg top (3-5 N) sets the grasp
@@ -497,13 +520,16 @@ campaign:
   # the release; 2026-11-27: release aim 0 of 2 from c3mm, vision 2 of 2).
   extract_vision_clearances: [c3mm, c1mm]
   clearances: [c3mm, c1mm, c0p2mm]
+  # When non-empty (e.g. [c3mm]), `campaign start` extracts the latest found_holes.yaml entry per matching hole into
+  # campaign/seed_found_holes.yaml and restores it into insert/found_holes.yaml at the start of every round.
+  seed_clearances: []
   start_clearance: c0p2mm
   park_clearance: c3mm
   # stop (default): any extract failure stops the campaign (2026-11-23: skip_shape went through three shapes with the
   # same systematic failure). skip_shape: a peg left in its hole blocks only its shape.
   on_extract_failure: stop
   # Holes inserted with --no-board-correction during campaigns (e.g. temporary workaround).
-  no_board_correction_holes: [l_shape_c3mm]
+  no_board_correction_holes: []
   # Holes the campaign never inserts into (logged as skipped; the peg stays where it is). 2026-11-25: triangle_c0p2mm
   # missed 4 of 5 episodes, each miss 5 tilt searches scraping the acrylic around it, now grooved.
   # 21:17: corner-in trial 2 inserted it (insert.hole_overrides); back in the campaign with that override.
@@ -515,7 +541,22 @@ submission:
   shapes: [round, hexagon, triangle, rectangle, l_shape]
   clearances: [c3mm, c1mm, c0p2mm, c0p03mm]
   extract_vision_clearances: [c3mm, c1mm]
-  no_board_correction_holes: [l_shape_c3mm]
+  no_board_correction_holes: []
+  # A missed subtask (2026-12-03, user): first_attempts tilt search attempts (loose holes plunge first, as always);
+  # with the peg still in the hand, it is re-seated: inserted into the same shape's first free hole of
+  # regrasp_clearances (never the subtask's own; the c3mm hole, c1mm when the subtask is c3mm) and extracted, so the
+  # fingers close on it again centred; then second_attempts more at the subtask's hole. Still not in: parked in its
+  # feeder socket and reported skipped. regrasp false or second_attempts 0: one try of first_attempts.
+  retry:
+    first_attempts: 3
+    regrasp: true
+    regrasp_clearances: [c3mm, c1mm]
+    second_attempts: 2
+    # first/second_attempts count single-line attempts. An attempt given several lines (the grid's lines + room for
+    # the searches after a jam: 4 for the corner shapes, 10 for round/hexagon, i.e. every attempt today) counts as
+    # all of them: each try, and the regrasp insert, stops after this many such attempts (2026-12-03, user: one
+    # attempt, regrasp, one attempt). null: no cap.
+    multi_line_attempts: 1
   # Speed-optimized overrides applied only in `pipeline submission` (campaign keeps insert.* defaults):
   insert_overrides:
     merge_fci: true
@@ -525,16 +566,18 @@ submission:
   # ManipulationNet mnet-client ROS service triggers (Full Autonomy):
   mnet:
     mode: ros2                 # ros2 | ros1 | disabled
-    ssh_host: null             # optional: "user@host" if mnet-client runs on a second PC
+    ssh_host: "827"            # second PC running mnet-client (null for local)
+    docker_container: mnet_ros2  # optional Docker container on ssh_host (null for host ROS 2)
+    ros2_setup: /opt/ros/humble/setup.bash
     ros_domain_id: null        # optional: ROS_DOMAIN_ID for ros2 mode
     finished_service: /mnet_client/current_task_finished
     skipped_service: /mnet_client/current_task_skipped
     timeout_s: 15.0
-  # Per-peg starting positions (feeder sockets) in BOARD frame (m, deg).
-  # PLACEHOLDERS: update x_m, y_m, z_m, yaw_deg to your physical feeder and set placeholder: false.
+  # Per-peg starting positions (feeder sockets) in ROBOT BASE frame (`frame: base`, m, deg).
+  # Converted into the active session's board frame automatically, so moving the board + re-running locate still hits the feeder.
   feeder:
-    round:     {placeholder: true, x_m: -0.128, y_m: -0.165, z_m: 0.025, yaw_deg: 0.0, clearance_mm: 1.0}
-    hexagon:   {placeholder: true, x_m: -0.068, y_m: -0.165, z_m: 0.025, yaw_deg: 0.0, clearance_mm: 1.0}
-    triangle:  {placeholder: true, x_m:  0.000, y_m: -0.165, z_m: 0.025, yaw_deg: 0.0, clearance_mm: 1.0}
-    rectangle: {placeholder: true, x_m:  0.061, y_m: -0.165, z_m: 0.025, yaw_deg: 0.0, clearance_mm: 1.0}
-    l_shape:   {placeholder: true, x_m:  0.120, y_m: -0.165, z_m: 0.025, yaw_deg: 0.0, clearance_mm: 1.0}
+    round:     {placeholder: false, frame: base, x_m: 0.414116, y_m: 0.189117, z_m: 0.002693, yaw_deg:  -0.82, clearance_mm: 1.0}
+    hexagon:   {placeholder: false, frame: base, x_m: 0.445549, y_m: 0.188477, z_m: 0.002966, yaw_deg: -90.00, clearance_mm: 1.0}
+    triangle:  {placeholder: false, frame: base, x_m: 0.477718, y_m: 0.189196, z_m: 0.002905, yaw_deg:  89.80, clearance_mm: 1.0}
+    rectangle: {placeholder: false, frame: base, x_m: 0.513061, y_m: 0.184239, z_m: 0.002873, yaw_deg: -90.18, clearance_mm: 1.0}
+    l_shape:   {placeholder: false, frame: base, x_m: 0.546707, y_m: 0.185675, z_m: 0.002816, yaw_deg:   1.48, clearance_mm: 1.0}

@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import datetime
+import random
 import shutil
 import time
 from pathlib import Path
@@ -38,12 +39,19 @@ from board_pipeline import extract, holefit, insert
 from board_pipeline.config import Config, PipelineError, load_yaml
 
 EXTRACT_FOUND_FILE = "extract_found_holes.yaml"
+SEED_FOUND_FILE = "seed_found_holes.yaml"
 # tries (2026-11-28, user): every physical try at the hole: each plunge and each tilt-search line (a line aborted
 # mid-way counts); board touches and probes do not. attempts / retries stay as before (a tilt search = 1).
 RESULT_FIELDS = ["time", "round", "shape", "hole", "role", "ok", "method_succeeded",
-                 "attempts", "retries", "duration_s", "run", "note", "tries"]
+                 "attempts", "retries", "duration_s", "run", "note", "tries",
+                 # the kill test (campaign start --test, 2026-12-13): the insert's arm, block and injected plane tilt
+                 "arm", "block", "bias_deg", "bias_dir_deg"]
 ATTEMPT_FIELDS = ["time", "round", "shape", "hole", "role", "run", "attempt_index",
-                  "method", "ok", "inserted", "stage", "plunge", "outcomes", "error"]
+                  "method", "ok", "inserted", "stage", "plunge", "outcomes", "error", "arm", "block"]
+# campaign start --test FILE: settings a block may override per insert (insert.run settings_override)
+# the insert settings a test may override: the test-wide `settings` (every test insert) and a block's (its rounds)
+TEST_SETTINGS = ("board_touches", "test_no_touch", "centre_after_insert", "require_corner_in", "contact_abort_force_n")
+TEST_MAX_BIAS_DEG = 1.6  # tilt_slide's probe_max_tilt_deg is 2.0 for the whole given plane (board slope ~0.25 deg)
 
 
 def settings(session_cfg: Config) -> dict:
@@ -123,13 +131,23 @@ def _retries(summary: dict) -> int:
     return max(0, _attempts(summary) - 1)
 
 
-def log_attempts(session, round_num: int, shape: str, hole: str, role: str, run_name: str, summary: dict) -> None:
+def log_attempts(session, round_num: int, shape: str, hole: str, role: str, run_name: str, summary: dict,
+                 test: dict | None = None) -> None:
     entries = (summary or {}).get("attempts") or []
     if not entries:
         return
     path = _dir(session) / "attempts.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     new = not path.exists()
+    if not new:  # a file from before a new column: rewrite it with the new header (as log_result)
+        with path.open(newline="") as f:
+            reader = csv.DictReader(f)
+            old_fields, old_rows = reader.fieldnames or [], list(reader)
+        if old_fields != ATTEMPT_FIELDS:
+            with path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=ATTEMPT_FIELDS, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows({k: r.get(k) or "" for k in ATTEMPT_FIELDS} for r in old_rows)
     now = datetime.datetime.now().isoformat(timespec="seconds")
     with path.open("a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=ATTEMPT_FIELDS)
@@ -156,6 +174,8 @@ def log_attempts(session, round_num: int, shape: str, hole: str, role: str, run_
                 "plunge": entry.get("plunge") or "",
                 "outcomes": outcomes_str,
                 "error": entry.get("error") or "",
+                "arm": (test or {}).get("arm", ""),
+                "block": (test or {}).get("block", ""),
             })
 
 
@@ -177,14 +197,42 @@ def _archive_file(src: Path, dst_dir: Path, stem: str, suffix: str) -> Path | No
     return dst
 
 
-def _reset_found_holes(session, label: str, save_for_extract: bool = False) -> Path | None:
+def _write_seed_found_holes(session, clearances: list[str]) -> int:
+    """Keep the latest found_holes.yaml entry per hole matching any suffix in `clearances`."""
+    seed_path = _dir(session) / SEED_FOUND_FILE
+    if not clearances:
+        if seed_path.exists():
+            seed_path.unlink()
+        return 0
+    entries = holefit.load_found(session.path)
+    suffixes = tuple("_" + cl for cl in clearances)
+    latest_idx: dict[str, int] = {}
+    for idx, entry in enumerate(entries):
+        hole = str(entry.get("hole") or "")
+        if hole.endswith(suffixes):
+            latest_idx[hole] = idx
+    kept = [entries[idx] for idx in sorted(latest_idx.values())]
+    if kept:
+        seed_path.parent.mkdir(parents=True, exist_ok=True)
+        seed_path.write_text(yaml.safe_dump({"holes": kept}, sort_keys=False))
+    elif seed_path.exists():
+        seed_path.unlink()
+    return len(kept)
+
+
+def _reset_found_holes(session, label: str, save_for_extract: bool = False, restore_seed: bool = True) -> Path | None:
     src = holefit.found_path(session.path)
-    if not src.exists():
-        return None
-    if save_for_extract:
-        _dir(session).mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, _dir(session) / EXTRACT_FOUND_FILE)
-    return _archive_file(src, _dir(session), f"found_holes_{label}", ".yaml")
+    archived = None
+    if src.exists():
+        if save_for_extract:
+            _dir(session).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, _dir(session) / EXTRACT_FOUND_FILE)
+        archived = _archive_file(src, _dir(session), f"found_holes_{label}", ".yaml")
+    seed = _dir(session) / SEED_FOUND_FILE
+    if restore_seed and seed.exists():
+        src.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(seed, src)
+    return archived
 
 
 def record_for(session, hole: str) -> dict | None:
@@ -240,14 +288,100 @@ def new_state(holes: dict, c: dict, iterations: int, shapes: list[str]) -> dict:
             "pegs": {shape: {"at": f"{shape}_{c['start_clearance']}", "record": None} for shape in shapes}}
 
 
-def _insert_args(args, hole: str, park: bool = False, no_board_correction_holes=()) -> SimpleNamespace:
-    return SimpleNamespace(hole=hole, attempts=None, height=None, tip_from=None, turn=0.0,
+# ------------------------------------------------------------------ the kill test (campaign start --test FILE)
+def load_test(path: Path, state: dict) -> dict:
+    """The test's YAML (pipeline/config/killtest_*.yaml): name, seed, arms (contact modes, rotated per insert), the
+    clearances the arms and the plane tilt apply to (arm_clearances), attempts per test insert, settings (TEST_SETTINGS
+    on every test insert, e.g. require_corner_in), and blocks of rounds,
+    each with an optional settings override (TEST_SETTINGS, on the clearances in settings_clearances, default every
+    insert hole) and plane_bias_deg (the injected plane tilt on the arm clearances). Validated against the state."""
+    raw = load_yaml(path)
+    t = {"name": str(raw.get("name") or path.stem), "file": str(path), "seed": int(raw.get("seed", 0)),
+         "arms": [str(a) for a in raw.get("arms") or []],
+         "arm_clearances": [str(c) for c in raw.get("arm_clearances") or []],
+         "attempts": int(raw["attempts"]) if raw.get("attempts") is not None else None,
+         "contact_policy": raw.get("contact_policy"), "settings": dict(raw.get("settings") or {}), "blocks": []}
+    unknown = [k for k in t["settings"] if k not in TEST_SETTINGS]
+    if unknown:
+        raise PipelineError(f"test {path}: settings {unknown} not allowed (only {', '.join(TEST_SETTINGS)})")
+    if not t["arms"] or any(a not in insert.CONTACT_MODES for a in t["arms"]):
+        raise PipelineError(f"test {path}: arms must be some of {', '.join(insert.CONTACT_MODES)}, not {t['arms']}")
+    bad = [c for c in t["arm_clearances"] if c not in state["clearances"]]
+    if not t["arm_clearances"] or bad:
+        raise PipelineError(f"test {path}: arm_clearances {t['arm_clearances']} must be campaign clearances "
+                            f"({', '.join(state['clearances'])})")
+    for b in raw.get("blocks") or []:
+        block = {"name": str(b["name"]), "rounds": int(b["rounds"]),
+                 "settings": dict(b.get("settings") or {}),
+                 "settings_clearances": [str(c) for c in b["settings_clearances"]] if b.get("settings_clearances")
+                 else list(state["clearances"]),
+                 "plane_bias_deg": float(b.get("plane_bias_deg") or 0.0)}
+        unknown = [k for k in block["settings"] if k not in TEST_SETTINGS]
+        if unknown:
+            raise PipelineError(f"test {path}: block {block['name']}: settings {unknown} not allowed "
+                                f"(only {', '.join(TEST_SETTINGS)})")
+        if block["rounds"] < 1 or not 0.0 <= block["plane_bias_deg"] <= TEST_MAX_BIAS_DEG:
+            raise PipelineError(f"test {path}: block {block['name']}: rounds >= 1 and plane_bias_deg in "
+                                f"[0, {TEST_MAX_BIAS_DEG}]")
+        if block["rounds"] % len(t["arms"]):
+            print(f"note: test block {block['name']}: {block['rounds']} rounds is not a multiple of the "
+                  f"{len(t['arms'])} arms: its arm x shape cells are not balanced")
+        t["blocks"].append(block)
+    if not t["blocks"]:
+        raise PipelineError(f"test {path}: no blocks")
+    return t
+
+
+def test_block(state: dict, round_num: int) -> dict | None:
+    """The test block round round_num belongs to (None: no test, or past its blocks)."""
+    t = state.get("test")
+    if not t:
+        return None
+    first = 1
+    for block in t["blocks"]:
+        if round_num < first + block["rounds"]:
+            return block
+        first += block["rounds"]
+    return None
+
+
+def test_insert(state: dict, round_num: int, shape: str, hole: str) -> dict | None:
+    """The kill test's arm and condition for one insert of the campaign (role insert; never a park): None without a
+    test. On an arm clearance the arm rotates with the round and the shape's place in state["shapes"] (each block of
+    a multiple of len(arms) rounds gives every shape every arm equally often); other clearances run the pipeline's
+    own script (b0, a plunge first). The plane tilt's direction is drawn per insert (seed, round, shape)."""
+    t = state.get("test")
+    block = test_block(state, round_num)
+    if not t or block is None:
+        return None
+    clearance = hole[len(shape) + 1:] if hole.startswith(shape + "_") else hole.rsplit("_", 1)[-1]
+    on_arm = clearance in t["arm_clearances"]
+    arm = t["arms"][(round_num - 1 + state["shapes"].index(shape)) % len(t["arms"])] if on_arm else "b0"
+    settings = dict(t.get("settings") or {})  # test-wide, then the block's on its clearances
+    if clearance in block["settings_clearances"]:
+        settings.update(block["settings"])
+    bias = block["plane_bias_deg"] if on_arm else 0.0
+    bias_dir = None
+    if bias:
+        bias_dir = round(random.Random(f"{t['seed']}:{round_num}:{shape}").uniform(0.0, 360.0), 1)
+        settings.update(test_plane_bias_deg=bias, test_plane_bias_dir_deg=bias_dir)
+    return {"arm": arm, "block": block["name"], "settings": settings, "bias_deg": bias,
+            "bias_dir_deg": bias_dir, "attempts": t.get("attempts"), "contact_policy": t.get("contact_policy")}
+
+
+def _insert_args(args, hole: str, park: bool = False, no_board_correction_holes=(),
+                 attempts: int | None = None) -> SimpleNamespace:
+    return SimpleNamespace(hole=hole, attempts=attempts, height=None, tip_from=None, turn=0.0,
                            no_joint_correction=False, slide_dir=None, pattern=None, search=None, method=None,
                            touches=None,
                            no_board_correction=bool(getattr(args, "no_board_correction", False)
                                                     or hole in (no_board_correction_holes or ())),
                            no_centre=park, no_record=park, here=False, dry_run=False,
-                           corner_in=getattr(args, "corner_in", None))
+                           corner_in=getattr(args, "corner_in", None),
+                           contact_mode=getattr(args, "contact_mode", None),
+                           contact_policy=getattr(args, "contact_policy", None),
+                           abort_torque=getattr(args, "abort_torque", None),
+                           no_release=False)
 
 
 def _extract_args(hole: str) -> SimpleNamespace:
@@ -288,11 +422,14 @@ def _advance_and_save(session, state: dict, rehome: bool = False) -> None:
     prev_round = state["round"]
     _advance(state)
     if state["round"] > prev_round:
-        archived = _reset_found_holes(session, f"round_{prev_round}", save_for_extract=False)
+        archived = _reset_found_holes(session, f"round_{prev_round}", save_for_extract=False, restore_seed=True)
         state["found_reset_round"] = state["round"]
+        seed_note = " (restored seed)" if (_dir(session) / SEED_FOUND_FILE).exists() else ""
         if archived is not None:
             print(f"campaign: archived round {prev_round} found_holes to {archived.name}; "
-                  f"reset for round {state['round']}")
+                  f"reset for round {state['round']}{seed_note}")
+        elif seed_note:
+            print(f"campaign: reset found_holes for round {state['round']}{seed_note}")
     save_state(session, state)
     if rehome and state["round"] > prev_round:
         rehome_gripper(session, state, prev_round)
@@ -333,8 +470,11 @@ def _attempts(summary: dict) -> int:
     return sum(1 for a in (summary or {}).get("attempts") or [] if a.get("method") != "touch")
 
 
-def _insert(session, args, probe_target, state, shape, hole, role) -> dict:
-    """One insert of the held peg. Updates the peg's place; returns insert's outcome."""
+def _insert(session, args, probe_target, state, shape, hole, role,
+            attempts: int | None = None, log_to_results: bool = True, test: dict | None = None) -> dict:
+    """One insert of the held peg. Updates the peg's place; returns insert's outcome. test (test_insert): the kill
+    test's arm (its contact mode) and the block's settings override for this insert; during a test, parks and
+    regrasps run the pipeline's own script (b0)."""
     cfg, s = session.cfg, insert.settings(session.cfg)
     if s.get("travel", "libfranka") != "libfranka":
         insert.start_launch(cfg, s)  # its probe approach is ROS (no-op when running)
@@ -342,9 +482,20 @@ def _insert(session, args, probe_target, state, shape, hole, role) -> dict:
     save_state(session, state)
     started = time.monotonic()
     skip_corr = settings(cfg).get("no_board_correction_holes") or ()
-    outcome = insert.run(session, _insert_args(args, hole, park=(role == "park"),
-                                               no_board_correction_holes=skip_corr), probe_target,
-                         restart_launch=False, raise_on_fail=False)
+    ins_args = _insert_args(args, hole, park=(role in ("park", "regrasp_park")),
+                            no_board_correction_holes=skip_corr, attempts=attempts)
+    run_kw = {}
+    if test is not None:
+        ins_args.contact_mode = test["arm"]
+        if test.get("contact_policy"):
+            ins_args.contact_policy = test["contact_policy"]
+        run_kw["settings_override"] = dict(test["settings"])
+        bias = f", plane tilt {test['bias_deg']:g} deg toward {test['bias_dir_deg']:g} deg" if test["bias_deg"] else ""
+        extra = f", {test['settings']}" if test["settings"] else ""
+        print(f"kill test: block {test['block']}, arm {test['arm']}{bias}{extra}", flush=True)
+    elif state.get("test"):
+        ins_args.contact_mode = "b0"
+    outcome = insert.run(session, ins_args, probe_target, restart_launch=False, raise_on_fail=False, **run_kw)
     summary = outcome["summary"]
     stopped = outcome["stopped"] or ""
     if outcome["inserted"] and not stopped:
@@ -361,15 +512,44 @@ def _insert(session, args, probe_target, state, shape, hole, role) -> dict:
         state["over"] = None
     state["pending"] = None
     save_state(session, state)
+    duration_s = time.monotonic() - started
     run_name = outcome["out"].name
-    log_attempts(session, state["round"], shape, hole, role, run_name, summary)
-    log_result(session, {"time": datetime.datetime.now().isoformat(timespec="seconds"), "round": state["round"],
-                         "shape": shape, "hole": hole, "role": role, "ok": int(bool(outcome["inserted"])),
-                         "method_succeeded": _method_succeeded(summary, bool(outcome["inserted"])),
-                         "attempts": _attempts(summary), "retries": _retries(summary), "tries": tries(summary),
-                         "duration_s": f"{time.monotonic() - started:.0f}",
-                         "run": run_name, "note": stopped})
-    return outcome
+    log_attempts(session, state["round"], shape, hole, role, run_name, summary, test=test)
+    if log_to_results:
+        log_result(session, {"time": datetime.datetime.now().isoformat(timespec="seconds"), "round": state["round"],
+                             "shape": shape, "hole": hole, "role": role, "ok": int(bool(outcome["inserted"])),
+                             "method_succeeded": _method_succeeded(summary, bool(outcome["inserted"])),
+                             "attempts": _attempts(summary), "retries": _retries(summary), "tries": tries(summary),
+                             "duration_s": f"{duration_s:.0f}",
+                             "run": run_name, "note": stopped, **_test_fields(test)})
+    return {**outcome, "duration_s": duration_s, "run_name": run_name, "stopped": stopped}
+
+
+def _test_fields(test: dict | None) -> dict:
+    if test is None:
+        return {}
+    return {"arm": test["arm"], "block": test["block"], "bias_deg": f"{test['bias_deg']:g}" if test["bias_deg"] else "",
+            "bias_dir_deg": f"{test['bias_dir_deg']:g}" if test["bias_dir_deg"] is not None else ""}
+
+
+def _regrasp_via_park(session, args, probe_target, state, shape: str, reason: str) -> None:
+    """Re-seat the held peg via its park_clearance (3 mm) hole: plunge-park, then re-extract cleanly."""
+    regrasp_hole = f"{shape}_{state['park_clearance']}"
+    print(f"\ncampaign: regrasping {shape} via {regrasp_hole} ({reason})", flush=True)
+    out = _insert(session, args, probe_target, state, shape, regrasp_hole, "regrasp_park")
+    if state["pegs"][shape]["at"] != regrasp_hole:
+        raise PipelineError(
+            f"regrasp park of {shape} in {regrasp_hole} failed ({out['stopped'] or 'not inserted'}); "
+            f"it is {'in the hand' if state['pegs'][shape]['at'] == 'hand' else 'somewhere unknown'}"
+        )
+    out = _extract(session, args, probe_target, state, shape)
+    if not out["ok"]:
+        where = {"hand": "it is in the hand", "hole": f"it is in {state['pegs'][shape]['at']}"}.get(
+            out["peg"], "where it is is unknown")
+        raise PipelineError(
+            f"regrasp extract of {shape} from {regrasp_hole} failed ({out['error']}); {where}; "
+            f"results in {out['out']}"
+        )
 
 
 def _extract(session, args, probe_target, state, shape) -> dict:
@@ -426,10 +606,26 @@ def cmd_run(session, args, probe_target) -> None:
     plan = _plan(state)
     if args.dry_run:
         print(describe(state))
+        if state.get("test"):
+            t = state["test"]
+            print(f"kill test {t['name']} ({t['file']}): arms {', '.join(t['arms'])} on "
+                  f"{', '.join(t['arm_clearances'])}; blocks " +
+                  ", ".join(f"{b['name']} x{b['rounds']}" for b in t["blocks"]))
         for r, shape, hole in plan[: args.max_inserts or 25]:
-            print(f"  round {r}: {hole}")
+            ti = test_insert(state, r, shape, hole)
+            note = ""
+            if ti is not None:
+                note = f"  [{ti['block']}] {ti['arm']}"
+                if ti["bias_deg"]:
+                    note += f", tilt {ti['bias_deg']:g} deg @ {ti['bias_dir_deg']:g}"
+                if ti["settings"]:
+                    note += f", {ti['settings']}"
+            print(f"  round {r}: {hole}{note}")
         print(f"... {len(plan)} inserts left")
         return
+    if state.get("test") and getattr(args, "contact_mode", None):
+        print(f"note: kill test {state['test']['name']}: --contact-mode {args.contact_mode} ignored (the test sets "
+              "each insert's arm)")
     print(f"campaign: {describe(state)}; {len(plan)} inserts left")
     if state["round"] > state.get("found_reset_round", 0) and state["step"] == 0 and state["shape_index"] == 0:
         _reset_found_holes(
@@ -474,7 +670,9 @@ def cmd_run(session, args, probe_target) -> None:
                     raise PipelineError(f"the hand holds the {holding[0]} peg, the next hole is {hole}: put it back "
                                         f"(`pipeline insert`), then `pipeline campaign peg {holding[0]} --at HOLE`")
                 print(f"\n======== campaign round {state['round']}/{state['rounds']}: {hole} ========", flush=True)
+                extracted_from = None
                 if state["pegs"][shape]["at"] != "hand":
+                    extracted_from = state["pegs"][shape]["at"]
                     out = _extract(session, args, probe_target, state, shape)
                     if not out["ok"]:
                         if out["peg"] != "hole" or c.get("on_extract_failure", "stop") == "stop":
@@ -487,7 +685,56 @@ def cmd_run(session, args, probe_target) -> None:
                         print(f"\ncampaign: the {shape} peg stays in {state['pegs'][shape]['at']}; its shape is skipped "
                               f"until `pipeline campaign peg {shape} --at HOLE`")
                         continue
-                out = _insert(session, args, probe_target, state, shape, hole, "insert")
+                if (
+                    extracted_from
+                    and extracted_from in (c.get("regrasp_after_extract_holes") or ())
+                    and state["pegs"][shape]["at"] == "hand"
+                    and hole != f"{shape}_{state['park_clearance']}"
+                ):
+                    _regrasp_via_park(session, args, probe_target, state, shape,
+                                      reason=f"after extract from {extracted_from}")
+                retry_cfg = c.get("retry_regrasp") or {}
+                first_att = int(retry_cfg.get("first_attempts") or 0)
+                second_att = int(retry_cfg.get("second_attempts") or 0)
+                ti = test_insert(state, state["round"], shape, hole)
+                if ti is not None:  # kill test: its attempts, no regrasp retry (a miss parks the peg)
+                    out = _insert(session, args, probe_target, state, shape, hole, "insert",
+                                  attempts=ti["attempts"], test=ti)
+                elif first_att > 0 and second_att > 0 and hole != f"{shape}_{state['park_clearance']}":
+                    out1 = _insert(session, args, probe_target, state, shape, hole, "insert",
+                                   attempts=first_att, log_to_results=False)
+                    if state["pegs"][shape]["at"] == "hand":
+                        _regrasp_via_park(session, args, probe_target, state, shape,
+                                          reason=f"after {first_att} failed attempts at {hole}")
+                        out2 = _insert(session, args, probe_target, state, shape, hole, "insert",
+                                       attempts=second_att, log_to_results=False)
+                        tot_att = _attempts(out1["summary"]) + _attempts(out2["summary"])
+                        tot_tries = tries(out1["summary"]) + tries(out2["summary"])
+                        note = f"regrasp_retry; {out2['stopped']}" if out2["stopped"] else "regrasp_retry"
+                        log_result(session, {
+                            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "round": state["round"], "shape": shape, "hole": hole, "role": "insert",
+                            "ok": int(bool(out2["inserted"])),
+                            "method_succeeded": _method_succeeded(out2["summary"], bool(out2["inserted"])),
+                            "attempts": tot_att, "retries": max(0, tot_att - 1), "tries": tot_tries,
+                            "duration_s": f"{out1['duration_s'] + out2['duration_s']:.0f}",
+                            "run": f"{out1['run_name']}+{out2['run_name']}", "note": note,
+                        })
+                        out = out2
+                    else:
+                        s1 = out1["summary"]
+                        log_result(session, {
+                            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "round": state["round"], "shape": shape, "hole": hole, "role": "insert",
+                            "ok": int(bool(out1["inserted"])),
+                            "method_succeeded": _method_succeeded(s1, bool(out1["inserted"])),
+                            "attempts": _attempts(s1), "retries": _retries(s1), "tries": tries(s1),
+                            "duration_s": f"{out1['duration_s']:.0f}",
+                            "run": out1["run_name"], "note": out1["stopped"],
+                        })
+                        out = out1
+                else:
+                    out = _insert(session, args, probe_target, state, shape, hole, "insert")
                 done += 1
                 at = state["pegs"][shape]["at"]
                 if at == "unknown":
@@ -510,18 +757,40 @@ def cmd_start(session, args) -> None:
         raise PipelineError("this session has a campaign already (`pipeline campaign status`); --fresh starts over "
                             "(existing results.csv / attempts.csv and found_holes.yaml are archived)")
     c = settings(session.cfg)
+    if getattr(args, "clearances", None):
+        c = {**c, "clearances": list(args.clearances)}
+    seed_clearances = (list(args.seed_clearances) if getattr(args, "seed_clearances", None) is not None
+                       else list(c.get("seed_clearances") or []))
     holes = load_yaml(session.cfg.path(session.cfg["holes"]))["holes"]
     shapes = args.shapes or list(c["shapes"])
     state = new_state(holes, c, args.rounds or int(c["rounds"]), shapes)
+    state["seed_clearances"] = seed_clearances
+    if getattr(args, "test", None):
+        test = load_test(Path(args.test).expanduser().resolve(), state)
+        rounds = sum(b["rounds"] for b in test["blocks"])
+        if args.rounds and args.rounds != rounds:
+            raise PipelineError(f"--rounds {args.rounds}, but the test's blocks add up to {rounds} rounds")
+        state["rounds"], state["test"] = rounds, test
+        print(f"kill test {test['name']}: arms {', '.join(test['arms'])} on {', '.join(test['arm_clearances'])}, "
+              f"{test['attempts'] or 'insert.attempts'} attempts per insert, no regrasp retry; blocks " +
+              ", ".join(f"{b['name']} x{b['rounds']}"
+                        + (f" (tilt {b['plane_bias_deg']:g} deg)" if b["plane_bias_deg"] else "")
+                        + (f" ({b['settings']})" if b["settings"] else "") for b in test["blocks"]))
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
     if args.fresh:
         _archive_file(_dir(session) / "results.csv", _dir(session), f"results_{stamp}", ".csv")
         _archive_file(_dir(session) / "attempts.csv", _dir(session), f"attempts_{stamp}", ".csv")
-    archived = _reset_found_holes(session, f"before_start_{stamp}", save_for_extract=True)
+    seeded = _write_seed_found_holes(session, seed_clearances)
+    if seed_clearances and seeded == 0:
+        raise PipelineError(
+            f"campaign seed_clearances={seed_clearances} matched 0 entries in {holefit.found_path(session.path)}"
+        )
+    archived = _reset_found_holes(session, f"before_start_{stamp}", save_for_extract=True, restore_seed=True)
     save_state(session, state)
     arch_note = f" (archived {archived.name}, kept snapshot for extract)" if archived is not None else ""
+    seed_note = f", seeded {seeded} {'/'.join(seed_clearances)} hole(s) per round" if seeded else ""
     print(f"campaign: {state['rounds']} rounds, row-wise across clearances {' -> '.join(state['clearances'])} "
-          f"and shapes {' -> '.join(shapes)}{arch_note}; the pegs must be in their {c['start_clearance']} holes "
+          f"and shapes {' -> '.join(shapes)}{arch_note}{seed_note}; the pegs must be in their {c['start_clearance']} holes "
           f"and the hand empty and open. `pipeline campaign run --dry-run` lists the inserts, "
           f"`pipeline campaign run` starts")
 
@@ -599,6 +868,34 @@ def _print_insert_table(title: str, groups: list[tuple[str, list[dict]]]) -> Non
               f"{s['avg_att']:5.1f} {s['avg_retries']:11.2f} {s['avg_dur']:7.0f}")
 
 
+def _print_test_table(state: dict, inserts: list[dict]) -> None:
+    """The kill test so far: per block, clearance and arm: inserts, first try (inserted with 1 try), eventual,
+    tries per insert, mean insert time. The full report (phases, failure modes, verdicts):
+    pipeline/tools/killtest_report.py."""
+    t = state["test"]
+    rows = [r for r in inserts if r.get("block")]
+    block = test_block(state, state["round"])
+    print(f"\nkill test {t['name']}: block {block['name'] if block else 'done'}")
+    if not rows:
+        return
+    print(f"{'block':7s} {'clearance':9s} {'arm':5s} {'n':>3s} {'first':>11s} {'eventual':>11s} {'tries':>6s} "
+          f"{'time s':>7s}")
+    for b in t["blocks"]:
+        for cl in state["clearances"]:
+            for arm in [*t["arms"], *([] if "b0" in t["arms"] else ["b0"])]:
+                cell = [r for r in rows if r["block"] == b["name"] and r["arm"] == arm and r["hole"].endswith("_" + cl)]
+                if not cell:
+                    continue
+                n = len(cell)
+                first = sum(1 for r in cell if int(r["ok"]) and str(r.get("tries")) == "1")
+                ok = sum(int(r["ok"]) for r in cell)
+                tr = [int(r["tries"]) for r in cell if r.get("tries") not in (None, "")]
+                dur = [float(r["duration_s"]) for r in cell if r.get("duration_s") not in (None, "")]
+                print(f"{b['name']:7s} {cl:9s} {arm:5s} {n:3d} {first:3d} ({100 * first / n:3.0f}%) "
+                      f"{ok:3d} ({100 * ok / n:3.0f}%) {(sum(tr) / len(tr)) if tr else 0:6.2f} "
+                      f"{(sum(dur) / len(dur)) if dur else 0:7.0f}")
+
+
 def cmd_status(session, args) -> None:
     state = load_state(session)
     if state is None:
@@ -637,6 +934,8 @@ def cmd_status(session, args) -> None:
               f"plunge {overall['plunge']}, tilt {overall['tilt']}, "
               f"avg attempts {overall['avg_att']:.2f}, avg retries/insertion {overall['avg_retries']:.2f}, "
               f"avg time {overall['avg_dur']:.0f} s")
+        if state.get("test"):
+            _print_test_table(state, inserts)
 
     extracts = [r for r in rows if r["role"] == "extract"]
     if extracts:
@@ -652,3 +951,7 @@ def cmd_status(session, args) -> None:
     parks = [r for r in rows if r["role"] == "park"]
     if parks:
         print(f"\nparks: {sum(int(r['ok']) for r in parks)}/{len(parks)} into the {state['park_clearance']} holes")
+
+    regrasps = [r for r in rows if r["role"] == "regrasp_park"]
+    if regrasps:
+        print(f"regrasps: {sum(int(r['ok']) for r in regrasps)}/{len(regrasps)} via the {state['park_clearance']} holes")

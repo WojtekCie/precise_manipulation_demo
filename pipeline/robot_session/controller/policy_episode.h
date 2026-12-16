@@ -47,7 +47,7 @@
 
 #include <Eigen/Dense>
 
-#include "policy.h"
+#include "search_policy.h"
 
 namespace policy {
 

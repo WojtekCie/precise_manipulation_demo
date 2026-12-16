@@ -80,6 +80,8 @@ def main():
         'joint_names': JOINT_NAMES,
         'measured_joints': [pos[name] for name in JOINT_NAMES],
         'color_stamp_s': got['color'].header.stamp.to_sec(),
+        'joints_stamp_s': j.header.stamp.to_sec(),
+        'saved_unix_s': time.time(),
     }, indent=2))
     print(f'saved {a.out}')
     rospy.signal_shutdown('done')

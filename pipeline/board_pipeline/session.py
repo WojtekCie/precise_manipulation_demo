@@ -34,6 +34,7 @@ from typing import Callable
 
 import yaml
 
+from board_pipeline import timeline
 from board_pipeline.config import SETUPS, Config, PipelineError, load_yaml
 
 DONE = ".done"
@@ -215,9 +216,18 @@ def run_stage(ctx: Context, stage: str, steps: list[Step], fresh: bool,
         path.mkdir(parents=True, exist_ok=True)
         print(f"\n[{stage}] {index}/{len(steps)} {step.name}: {step.help}")
         start = time.time()
-        step.run(ctx, path)
+        timeline.event("step_start", stage=stage, step=step.name, index=index, dir=path)
+        try:
+            step.run(ctx, path)
+        except BaseException as error:
+            timeline.event("step_end", stage=stage, step=step.name, index=index, ok=False,
+                           error=f"{type(error).__name__}: {error}")
+            raise
+        end = time.time()
+        timeline.event("step_end", stage=stage, step=step.name, index=index, ok=True)
         marker.write_text(json.dumps({"finished": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
-                                      "seconds": round(time.time() - start, 1)}) + "\n")
+                                      "seconds": round(end - start, 1),
+                                      "started_unix": round(start, 3), "finished_unix": round(end, 3)}) + "\n")
         if step.name == until and index < len(steps):
             print(f"\n[{stage}] stopped after {until} (--until); rerun without it to continue")
             return False
