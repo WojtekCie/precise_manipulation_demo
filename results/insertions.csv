@@ -1,0 +1,7 @@
+time,target_depth_mm,depth_at_rest_mm,peak_force_down_N,peak_force_side_N,result
+18:27,8.6,8.28,17.2,13.7,inserted
+18:36,9.6,9.26,17.7,12.7,inserted
+18:42,9.6,9.22,18.2,13.6,inserted
+18:43,9.6,9.29,18.4,13.9,inserted
+18:45,9.6,,18.3,1.0,jammed at the mouth
+18:46,9.6,9.22,18.1,14.6,inserted

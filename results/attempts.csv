@@ -1,0 +1,10 @@
+trial,attempt,counted,result,inserted,reason,found_on_line,lines,line_offsets_mm,touches,corner1_height_mm,corner2_height_mm,corner3_height_mm,corner4_height_mm,square_height_mm,square_tilt_deg,square_misfit_mm,hole_x_mm,hole_y_mm,hole_z_mm,hole_drop_mm,hole_minus_camera_along_slide_mm,hole_minus_camera_across_slide_mm,folder
+1,1,yes,found,,,1,found,,new,91.422,91.592,91.888,91.592,91.646,2.056,0.029,466.980,-55.716,91.000,0.515,-1.816,-0.513,trial_01/find/2026-12-18_164850
+2,1,yes,stopped,,the touches do not fit the black square: they miss one plane by 0.10 mm (at most 0.10). A corner was probably missed,,,,new,92.302,92.451,92.349,91.781,92.192,3.109,0.104,,,,,,,trial_02/find/2026-12-18_170442
+2,2,yes,stopped,,the touches do not fit the black square: they miss one plane by 0.11 mm (at most 0.10). A corner was probably missed,,,,new,92.287,92.447,92.322,91.725,92.164,3.338,0.109,,,,,,,trial_02/find/2026-12-18_170600
+2,3,yes,not found,,,,off-square,,new,92.418,92.583,92.529,92.531,92.519,0.886,0.043,,,,,,,trial_02/find/2026-12-18_171100
+3,1,yes,found,,,1,found,+0.0,new,92.358,92.573,92.629,92.577,92.553,1.764,0.042,479.982,-91.689,91.764,0.648,-2.836,0.191,trial_03/find/2026-12-18_173203
+4,1,yes,found,,,1,found,+0.0,new,92.374,92.504,92.596,92.513,92.516,1.458,0.012,535.981,-9.503,91.861,0.615,-3.065,-0.485,trial_04/find/2026-12-18_174127
+5,1,yes,found,,,1,found,+0.0,new,92.330,92.442,92.620,92.538,92.511,1.884,0.007,549.044,-137.579,91.473,0.794,-1.839,-0.752,trial_05/find/2026-12-18_175318
+6,1,yes,found,,,1,found,+0.0,new,92.274,92.442,92.623,92.464,92.477,2.272,0.001,592.178,-68.006,91.821,0.625,-2.567,-1.026,trial_06/find/2026-12-18_181411
+7,1,yes,found,yes,,1,found,+0.0,new,92.251,92.350,92.550,92.437,92.425,1.847,0.001,539.955,-74.101,91.756,0.602,-3.117,-0.500,trial_07/find/2026-12-18_182719
