@@ -1,0 +1,99 @@
+# The DC-jack demo (2026-12-11): a DC plug into the TP-Link TL-SG1005P's power jack. Settings over
+# pipeline.yaml's, for a session made with
+#
+#   ./pipeline/pipeline new --setup eye_in_hand --calib-from 2026-12-01_eye_in_hand \
+#       --overlay pipeline/config/dc_demo.yaml
+#
+# (`pipeline new --overlay`: mappings merged key by key, anything else, lists too, replaced). Everything else is the
+# NIST board's pipeline unchanged; docs/running.md has the procedure and what is assumed.
+
+# The switch's back panel is the "board" (the vision model: pose-refinement/boardpose/board_model.py), its
+# jack the one hole; the plug's grasp beside the pegs'.
+holes: pipeline/config/holes_switch.yaml
+grasps: pipeline/config/grasps_dc.yaml
+
+eye_in_hand:
+  # The panel's outline maps onto itself turned half way round; only its openings (the jack, the lock slot, the two
+  # switch windows) tell the two poses apart, and the rim fit's residual does not (it scores the edges it finds).
+  # seed_fit refines both and keeps the one with edges at its openings (half_turn_ratio times the other's,
+  # rimfit.half_turn). board_x_base: the board's +x (toward the jack, the slide's direction) in the base frame, the
+  # operator's placement: it decides when neither pose has edges at its openings, and a pose against it stops
+  # locate. null (2026-12-16: the switch may stand either way round, the system adapts): the openings
+  # alone decide, unclear openings stop locate; locate prints the jack's side. The slide follows the board (its
+  # slide_dir_board_deg), so it runs along base +y or -y with the jack on the robot's left or right.
+  half_turn_check: true
+  board_x_base: null
+  half_turn_ratio: 1.5
+  half_turn_min_support: 0.5     # the openings' edges over the outline's (synthetic: 1.3-3.7 right, <= 0.06 turned)
+  locate:
+    views: 8
+    # The views' agreement at the panel's corners (50 x 12.6 mm from its centre, the board model's BOARD_HALF):
+    # a small panel's tilt is less certain per view than the NIST board's.
+    max_view_spread_mm: 2.5
+
+insert:
+  # robot.launch as the pipeline starts it (when none answers), WITH the hand in the URDF (2026-12-16): the
+  # template's load_gripper:=false loads a robot_description without panda_hand_tcp, and the capture tool (locate's
+  # look and views, tip_link panda_hand_tcp) then fails before moving ("link panda_hand_tcp has no parent joint").
+  # It also starts franka_gripper (the hand's ROS node); grasp/insert drive the hand through libfranka.
+  robot_launch: roslaunch panda_calibration robot.launch robot_ip:=172.16.0.2 moveit:=false
+  # No plunge into the jack (its centre pin, the housing's 0.5-1 mm step): the three board touches only
+  # (no_plunge_max_clearance_mm >= the jack's 1.0 mm), then the tilt search.
+  no_plunge_max_clearance_mm: 1.0
+  # The panel's own plane every time, from three touches on its flat metal (holes_switch.yaml touch_points_m); the
+  # NIST board's height model does not apply.
+  board_height_model: false
+  board_touches: 3
+  # The panel's height from vision is less certain than the NIST board's: a touch up to 5 mm from it is believed, and
+  # the touches start 8 mm above it (5 before; the descent's 3 mm free travel then still ends above a panel up to
+  # 5 mm higher than vision has it).
+  board_max_off_m: 0.005
+  # Gentler touches (2026-12-16, first insert: the plug is loose in the fingers; at 5 mm/s, 7 N and 0.6 mm held back
+  # the touch stopped 160 ms after contact at 6-8 N, the plug gave ~0.6 mm sideways and with the arm's unsettled start
+  # tripped --posture-max-error 1.5 mm; insert/2026-12-16_162204/peck.csv). Free descents there: force change <= 1.3 N,
+  # held back <= 0.10 mm. Now 2 mm/s, 2.5 N, 0.3 mm: contact seen ~25-30 ms after it starts, ~2-3 N.
+  peck_options: [--peck-spacing, "0.0017", --peck-radius, "0.006", --peck-hover, "0.008", --peck-speed, "0.002",
+                 --peck-contact-force, "2.5", --peck-free-travel, "0.003", --peck-max-error, "0.0003",
+                 --peck-max-points, "60", --posture-max-force-change, "45"]
+  # Inserted: the plug's face this far below the touched panel (its housing 0.47-0.75 mm above it, measured
+  # 2026-12-16). 4.5 mm: past the barrel's mouth, before the contact spring (4.7 mm in the CAD), which the 12 N hold
+  # may not pass. Fully seated by hand the face is 8.4 mm below the panel (measured: 34.5 mm face to body edge, that
+  # edge 26.1 mm above the panel); by hand it goes in smoothly, then needs ~12 N upright. First runs: 4.5 mm (on
+  # purpose weaker: inserted before the spring). Then 0.008 with --hold-force 15 in tilt_slide_args below (simulated
+  # at 8 mm against a 12 N +-20% spring: 12 N seats only 46/80, the command barely matching the spring; 15 N 80/80).
+  peck_insert_depth_m: 0.0045
+  # The plug hangs on its cable: no random wrist turn (round_random_turn), no slide in a random direction
+  # (round_slide_random; the jack's slide is fixed on the panel below), no edge-in start inside the jack (corner_in),
+  # no wall touches with the plug in the barrel round the centre pin (centre_after_insert).
+  round_random_turn: false
+  round_slide_random: false
+  round_edge_in: false
+  corner_in: "off"
+  centre_after_insert: false
+  hole_overrides:
+    dc_jack:
+      # The slide along the panel's +x: from the flat metal (x 13 mm) over the opening's 0.3 mm gap onto the jack
+      # housing's side (x 18.8 mm, 0.5-1 mm proud), over the barrel (axis x 23.1 mm), ending before the lock slot
+      # (x 39.75 mm); 7 lines 0.64 mm apart (tilt_leads.yaml dc_jack, tools/dc_jack_leads.py).
+      slide_dir_board_deg: 0.0
+      # peg_search's step-over: a stall without a dip (the housing's side), or one dipped less than 0.4 mm (the
+      # barrel's centre pin, its 1 mm dome flush with the housing top), is stepped over: pause, lift 1 mm, advance,
+      # descend; at most 4 per line. The line ends 8 mm past the last step's stall. Simulated in
+      # robot_session/controller/dc_jack_test.cpp (docs/running.md).
+      # Forces (by hand, 2026-12-16): the search slides on 2-3 N; once in the barrel, straightened upright, it needs
+      # ~12 N to seat. peg_search already does that: --press (search, default 6 N) during the tilt and slide, then
+      # the upright, then the hold's --hold-force push. Simulated (dc_jack_test, spring 12 N): press 3 and 2 N both
+      # 315/315 sweep, 160/160 Monte Carlo.
+      # 2026-12-16, after the robot's first search (insert/2026-12-16_162945): tilted BACK (the top
+      # toward -d: the face's leading edge raised rides onto the housing, the trailing edge is the lead), the run-up
+      # so the tip starts where it did (lead 15.1 mm = tip 12.35 mm before the hole), the line end once the trailing
+      # lead is 1.5 mm past the centre, 12 mm past a step's stall; the slide target at most 1.6 mm ahead of the tip
+      # (held there 0.15 s: a stall, so the step-over lifts; the robot crept on at ~90 % with ~10 N, no stall), the
+      # descent's contact at 3 N, the board follow at most 0.5 mm (it pressed a climbing plug down: 7.6 N); force
+      # guard (O_F_ext_hat_K less its air value): stop above 5 N sideways / 8 N down in the search, 6 / 16 N in the
+      # upright and hold, 15 N in the air; the forces printed every 0.5 s with their limits.
+      # 2026-12-16 17:30 (insert/2026-12-16_172958): the plug stopped 8 mm in with the target
+      # 1.2-1.4 mm ahead, short of the 1.6 mm cap, and ~2 N across took the lateral sum over 5 N first: no
+      # step-over. Now the cap 0.8 mm (~2 N) held 0.1 s, the preload 0.5 mm (under it), the tilt 6 deg (the leading
+      # edge 0.57 mm up; 8+ deg fails in dc_jack_test). Per session overridable in tuning.yaml.
+      tilt_slide_args: [--step-lift, "0.001", --step-max, "4", --step-max-dip, "0.0004", --step-end-after, "0.012", --press, "3", --hold-force, "12", --tilt-back, --lead-run-up, "0.0151", --lead-end-along, "0.0015", --slide-max-lead, "0.0008", --slide-pin-time, "0.1", --preload, "0.0005", --tilt-deg, "6", --contact-force, "3", --follow-max, "0.0005", --force-limit-search, "5", "8", --force-limit-hold, "6", "16", --force-limit-air, "15", --force-display, "0.5"]

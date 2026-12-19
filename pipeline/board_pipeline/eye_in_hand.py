@@ -22,8 +22,11 @@ export_hole_target.py), where the numbers in the 2026-10-12 notes come from.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import multiprocessing
+import os
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,9 +43,33 @@ from board_pipeline.session import BOARD_POSE, CALIBRATION, Context, Step, sha25
 
 BOARD_HALF = np.array([0.160, 0.125])
 SURFACE_Z = 0.025
-# Board top corners and centre: "accuracy at the board" is measured here.
-POINTS = np.array([[sx * BOARD_HALF[0], sy * BOARD_HALF[1], SURFACE_Z, 1.0]
-                   for sx in (-1, 1) for sy in (-1, 1)] + [[0, 0, SURFACE_Z, 1.0]]).T
+
+
+def _points(half) -> np.ndarray:
+    """Board top corners and centre: "accuracy at the board" is measured here."""
+    return np.array([[sx * half[0], sy * half[1], SURFACE_Z, 1.0]
+                     for sx in (-1, 1) for sy in (-1, 1)] + [[0, 0, SURFACE_Z, 1.0]]).T
+
+
+POINTS = _points(BOARD_HALF)
+
+
+def use_board_extent(cfg) -> None:
+    """BOARD_HALF and POINTS from the board model when it has its own (the DC-jack demo's switch panel, 100 x 25.2 mm,
+    2026-12-11: the views are planned to see it, the views' agreement is measured at its corners). The NIST board's
+    model has none: 320 x 250 mm."""
+    global BOARD_HALF, POINTS
+    rimfit.load(cfg)
+    half = getattr(rimfit.board_model, "BOARD_HALF", None)
+    if half is not None and not np.allclose(half, BOARD_HALF):
+        BOARD_HALF = np.asarray(half, float)
+        POINTS = _points(BOARD_HALF)
+        print(f"  board extent from the board model: {2e3 * BOARD_HALF[0]:.1f} x {2e3 * BOARD_HALF[1]:.1f} mm")
+
+
+def turned_half(T: np.ndarray) -> np.ndarray:
+    """The board pose turned half way round about its own z (the panel's outline maps onto itself)."""
+    return np.asarray(T) @ np.diag([-1.0, -1.0, 1.0, 1.0])
 GRAVITY = np.array([0, 0, -1.0])
 # TEST HACK (2026-11-16, to try trajectories while the -x error is investigated):
 # `calibrate` writes board_pose.json with the board moved by this in panda_link0
@@ -273,6 +300,33 @@ def robot_side_views(count, centre, normal, base_board, x, visible, clear, segme
     return [found[i][0] for i in chain], report
 
 
+_SAMPLE = None               # plan_views' sample function, inherited by its forked workers
+ROBOT_CPUS = {10, 11}        # docker/robot_rt_tune.sh: the robot's network and control cores
+
+
+def _start_worker() -> None:
+    os.nice(19)
+    others = os.sched_getaffinity(0) - ROBOT_CPUS
+    if others:
+        os.sched_setaffinity(0, others)
+    cv2.setNumThreads(1)
+
+
+def _run_sample(index):
+    return _SAMPLE(index)
+
+
+def _in_order(sample, count: int, workers: int):
+    """sample(0), sample(1) ... in this order; on `workers` low-priority processes when more than one."""
+    if workers <= 1:
+        yield from map(sample, range(count))
+        return
+    global _SAMPLE
+    _SAMPLE = sample
+    with multiprocessing.get_context("fork").Pool(workers, _start_worker) as pool:
+        yield from pool.imap(_run_sample, range(count), chunksize=8)
+
+
 def plan_views(q0, base_board, x, K, width, height, count, p, robot_side=0):
     """Joint poses that view the static board from varied directions.
 
@@ -317,17 +371,21 @@ def plan_views(q0, base_board, x, K, width, height, count, p, robot_side=0):
         return not (np.any(uv < p.image_margin) or np.any(uv[:, 0] > width - p.image_margin)
                     or np.any(uv[:, 1] > height - p.image_margin))
 
-    accepted = []
-    for _ in range(4000):
-        tilt = math.radians(p.max_tilt_deg) * math.sqrt(rng.uniform())
-        az = rng.uniform(0, 2 * math.pi)
-        dist = rng.uniform(p.min_dist, p.max_dist)
+    # The random numbers of every sample first, in the order they were always drawn: plan.workers > 1 then gives the
+    # same views as one process, only sooner (2026-12-18: 80 s, all 4000 samples, for the switch's panel).
+    draws = [(rng.uniform(), rng.uniform(0, 2 * math.pi), rng.uniform(p.min_dist, p.max_dist),
+              rng.uniform(-0.03, 0.03, 2), rng.uniform(-p.max_roll_deg, p.max_roll_deg)) for _ in range(4000)]
+
+    def sample(index):
+        """(q, camera pose) of one random view, None when it is out of reach, too low or does not show the board."""
+        u, az, dist, shift, roll_deg = draws[index]
+        tilt = math.radians(p.max_tilt_deg) * math.sqrt(u)
         e1 = np.cross(normal, [1, 0, 0])
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(normal, e1)
         direction = math.cos(tilt) * normal + math.sin(tilt) * (math.cos(az) * e1 + math.sin(az) * e2)
         cam_pos = centre + dist * direction
-        aim = centre + base_board[:3, :3] @ np.r_[rng.uniform(-0.03, 0.03, 2), 0]
+        aim = centre + base_board[:3, :3] @ np.r_[shift, 0]
         z = aim - cam_pos
         z /= np.linalg.norm(z)
         ref = base_board[:3, 0] - z * (base_board[:3, 0] @ z)
@@ -336,7 +394,7 @@ def plan_views(q0, base_board, x, K, width, height, count, p, robot_side=0):
         # rolling the camera far from it needs large moves of joints 1-6.
         x0 = look_x - z * (look_x @ z)
         roll0 = math.atan2(np.cross(ref, x0) @ z, ref @ x0)
-        roll = roll0 + math.radians(rng.uniform(-p.max_roll_deg, p.max_roll_deg))
+        roll = roll0 + math.radians(roll_deg)
         xa = math.cos(roll) * ref + math.sin(roll) * np.cross(z, ref)
         cam = np.eye(4)
         cam[:3, :3] = np.c_[xa, np.cross(z, xa), z]
@@ -349,14 +407,18 @@ def plan_views(q0, base_board, x, K, width, height, count, p, robot_side=0):
                 d = np.linalg.norm(q - s)
                 if best is None or d < best[1]:
                     best = (q, d)
-        if best is None:
-            continue
-        q = best[0]
-        if not visible(q):
-            continue
-        accepted.append((q, cam))
-        if len(accepted) >= max(15 * count, 450):
-            break
+        if best is None or not visible(best[0]):
+            return None
+        return best[0], cam
+
+    accepted = []
+    with contextlib.closing(_in_order(sample, len(draws), int(getattr(p, "workers", 1)))) as samples:
+        for found in samples:
+            if found is None:
+                continue
+            accepted.append(found)
+            if len(accepted) >= max(15 * count, 450):
+                break
     if not accepted:
         raise PipelineError("no reachable view of the board passed the checks; "
                             "is the board inside the workspace?")
@@ -440,7 +502,7 @@ def _capture_tool(ctx: Context, poses: Path, out: Path) -> None:
                "--cameras", _cp(ctx, ctx.cfg.path(e["cameras_config"])),
                "--config", _cp(ctx, ctx.cfg.path(ctx.cfg["robot"]["config"])),
                "--out", _cp(ctx, out), "--speed-scale", e["speed_scale"], "--no-detect",
-               "--timeout-scale", e.get("timeout_scale", 1.0),
+               "--timeout-scale", e.get("timeout_scale", 1.0), *(e.get("capture_args") or []),
                own=out.parent, interactive=True)
 
 
@@ -516,6 +578,7 @@ def make_steps(stage: str) -> list[Step]:
             intr = factory
         rimfit.write_camera_info(view, intr, info["width"], info["height"], info["frame_id"])
         rimfit.load(ctx.cfg)
+        use_board_extent(ctx.cfg)
         print("  searching the whole image for the board (depth-seeded, ~1 min)")
         fit = rimfit.fit_depth_seeded(view, intr, bias)
         max_mad = _settings(ctx)["max_mad_px"]
@@ -524,13 +587,15 @@ def make_steps(stage: str) -> list[Step]:
             raise PipelineError(f"seed fit failed ({detail}); check that the whole board is in "
                                 f"{view / 'color.png'}, or move the arm and use --here")
         T = np.asarray(fit["T_cam_board"])
-        rimfit.overlay(view, intr, T, out / "overlay.jpg")
         q0 = np.asarray(json.loads((view / "joints.json").read_text())["measured_joints"])
         if calibrating:
             x = np.asarray(json.loads(ctx.cfg.path(_settings(ctx)["prior_handeye"]).read_text())["matrix"])
-            base_board = panda.fk(q0, "panda_link6") @ x @ T
+            to_base = lambda cam_board: panda.fk(q0, "panda_link6") @ x @ cam_board  # noqa: E731
         else:
-            base_board = _calibration(ctx).base_board(q0, T)
+            to_base = lambda cam_board: _calibration(ctx).base_board(q0, cam_board)  # noqa: E731
+        T, fit = half_turn_check(ctx, view, intr, bias, T, fit, to_base)
+        rimfit.overlay(view, intr, T, out / "overlay.jpg")
+        base_board = to_base(T)
         (out / "seed.json").write_text(json.dumps({"T_base_board": base_board.tolist()}, indent=2))
         print(f"  rim mad {fit['mad_px']:.3f} px, camera-board distance {np.linalg.norm(T[:3, 3]):.3f} m")
         print(f"  board centre in base (approx.): {np.round(base_board[:3, 3] * 1000, 1)} mm")
@@ -538,6 +603,7 @@ def make_steps(stage: str) -> list[Step]:
 
     def plan(ctx: Context, out: Path) -> None:
         e = _settings(ctx)
+        use_board_extent(ctx.cfg)
         seed = ctx.step_dir(stage, "seed_fit")
         view = seed / "view"
         intr, info = rimfit.read_camera_info(view)
@@ -560,7 +626,8 @@ def make_steps(stage: str) -> list[Step]:
     def capture(ctx: Context, out: Path) -> None:
         poses = ctx.step_dir(stage, "plan") / "poses.yaml"
         count = len(yaml.safe_load(poses.read_text())["poses"])
-        _confirm(ctx, f"The arm moves to READY, then through {count} planned views of the board "
+        first = "" if "--no-ready" in (_settings(ctx).get("capture_args") or []) else "to READY, then "
+        _confirm(ctx, f"The arm moves {first}through {count} planned views of the board "
                       f"at speed scale {_settings(ctx)['speed_scale']}.")
         try:
             _capture_tool(ctx, poses, out / "capture")
@@ -640,6 +707,7 @@ def make_steps(stage: str) -> list[Step]:
 
     def solve_calibration(ctx: Context, out: Path) -> None:
         e = _settings(ctx)
+        use_board_extent(ctx.cfg)
         bundled = ctx.step_dir(stage, "bundle")
         views = _load_views(bundled, e["max_mad_px"])
         terms = model_terms(e["calibrate"]["model"])
@@ -743,6 +811,7 @@ def make_steps(stage: str) -> list[Step]:
 
     def solve_locate(ctx: Context, out: Path) -> None:
         e = _settings(ctx)
+        use_board_extent(ctx.cfg)
         cal = _calibration(ctx)
         views = _load_views(ctx.step_dir(stage, "fit"), e["max_mad_px"])
         if len(views) < 2:
@@ -797,6 +866,50 @@ def make_steps(stage: str) -> list[Step]:
     else:
         steps += [Step("solve", "combine the views into one board pose", solve_locate)]
     return steps
+
+
+def half_turn_check(ctx: Context, view: Path, intr, bias, T: np.ndarray, fit: dict, to_base):
+    """The seed fit or the same pose turned half way round about the board's z (eye_in_hand.half_turn_check, the
+    DC-jack demo's switch panel, 2026-12-11: its outline maps onto itself, only its openings tell the two apart;
+    rimfit.half_turn). When the openings show no edges either way, eye_in_hand.board_x_base (a base-frame
+    direction: the operator's placement) decides. A pose against it stops locate: the switch stands turned round
+    from where the demo expects it, or the fit is wrong; either way the jack is not where the search would go.
+    board_x_base null (2026-12-16): either way round; the openings decide, and unclear openings stop locate.
+    Returns (T, fit)."""
+    e = _settings(ctx)
+    if not e.get("half_turn_check", False):
+        return T, fit
+    expected = e.get("board_x_base")
+
+    def agrees(cam_board) -> bool:
+        return expected is None or float(to_base(np.asarray(cam_board))[:3, 0] @ np.asarray(expected, float)) > 0.0
+
+    fit, report = rimfit.half_turn(view, intr, fit, bias, agrees if expected is not None else None,
+                                   float(e.get("half_turn_ratio", 1.5)), float(e.get("half_turn_min_support", 0.5)))
+    if report:
+        print("  " + report)
+    T = np.asarray(fit["T_cam_board"])
+    x = to_base(T)[:3, 0]
+    side = {(0, 1): "left (base +y)", (0, -1): "right (base -y)", (1, 0): "away from the robot (base +x)",
+            (-1, 0): "toward the robot (base -x)"}
+    main = (0, int(np.sign(x[1]))) if abs(x[1]) >= abs(x[0]) else (int(np.sign(x[0])), 0)
+    print(f"  board x (toward the jack) in base: [{x[0]:+.2f} {x[1]:+.2f} {x[2]:+.2f}]: the jack on the robot's "
+          f"{side[main]}")
+    if expected is None and report and "no placement given" in report:
+        # No placement given (eye_in_hand.board_x_base null, 2026-12-16: the switch stands either way round): the
+        # openings alone decide, and when they do not, guessing would aim the search at the lock slot's side.
+        rimfit.overlay(view, intr, T, view.parent / "overlay.jpg")
+        raise PipelineError("cannot tell which way round the switch stands: its openings show no edges either way "
+                            f"({report}). Check {view.parent / 'overlay.jpg'}; light the panel or set "
+                            "eye_in_hand.board_x_base to the jack's base direction (e.g. [0, -1, 0]: the robot's "
+                            "right) in the session's config.yaml, then rerun `pipeline locate --from seed_fit`")
+    if not agrees(T):
+        rimfit.overlay(view, intr, T, view.parent / "overlay.jpg")
+        raise PipelineError(f"the fitted board's x (toward the jack) points away from {expected} in the base frame "
+                            "(eye_in_hand.board_x_base): stand the switch as configured, or set board_x_base null "
+                            f"(the openings decide), or check the fit in {view.parent / 'overlay.jpg'}; then rerun "
+                            "`pipeline locate --from seed_fit`")
+    return T, fit
 
 
 def mean_transform(transforms):

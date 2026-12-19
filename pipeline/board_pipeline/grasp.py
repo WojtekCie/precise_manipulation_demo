@@ -91,9 +91,13 @@ def _grasps(cfg) -> tuple[str, dict]:
     return source, load_yaml(cfg.path(source))
 
 
-def grasp_width_mm(cfg, shape: str) -> float:
-    """Finger width with the peg of this shape seated in the V-block, mm."""
+def grasp_width_mm(cfg, shape: str, hole_name: str | None = None) -> float:
+    """Finger width with the peg of this shape seated in the V-block, mm; hole_name: that hole's own grasp width when
+    grasps.yaml gives one (holes.<hole>.grasp_width_mm, the DC-jack demo's plug)."""
     source, grasps = _grasps(cfg)
+    own = (grasps.get("holes") or {}).get(hole_name or "", {}) or {}
+    if "grasp_width_mm" in own:
+        return float(own["grasp_width_mm"])
     shapes = grasps["shapes"]
     if shape not in shapes:
         raise PipelineError(f"no peg shape {shape!r} in {source}; the shapes are {', '.join(shapes)}")
@@ -126,6 +130,9 @@ def hole_tool(cfg, hole: dict, name: str, turn: float | None = None,
     except KeyError as error:
         raise PipelineError(f"{source} has no grasp for {name} ({hole['shape']}); "
                             "regenerate it with pipeline/tools/extract_grasps.py") from error
+    # A hole's own grasp over its shape's (grasps.yaml holes.<hole>: tcp, grasp_width_mm, yaw_period_deg): the DC-jack
+    # demo's plug (2026-12-10), a round peg held unlike the NIST one.
+    shape = {**shape, **{key: centre[key] for key in ("tcp", "grasp_width_mm", "yaw_period_deg") if key in centre}}
     tcp = shape["tcp"]
     if mirror:
         tcp, centre = mirror_seat(tcp, centre)
@@ -403,6 +410,12 @@ def resolve_tip(tool: Tool, tip_from: str | None, session_path: Path | None, hos
     if tip_from:
         return apply_pivot_tip(tool, load_pivot_tip(host_path(tip_from) if host_path else Path(tip_from)))
     if session_path is not None:
+        # sessions/<session>/tuning.yaml plug_tip.from_flange_mm (the DC-jack demo, 2026-12-16): by hand
+        from board_pipeline import tuning
+        tuned = tuning.tip_tcp_m(tuning.load(session_path))
+        if tuned is not None:
+            return (replace(tool, tip_offset=tuned),
+                    f"by hand, {tuning.FILE_NAME} plug_tip.from_flange_mm (CAD {np.round(tool.tip_offset * 1e3, 2)} mm)")
         path = session_tip_path(session_path, tool.shape)
         if path.exists():
             tool, source = apply_pivot_tip(tool, load_pivot_tip(path))

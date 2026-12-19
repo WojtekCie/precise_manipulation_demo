@@ -54,7 +54,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from board_pipeline import beliefgrid, boardheight, grasp, holefit, ros
+from board_pipeline import beliefgrid, boardheight, grasp, holefit, ros, tuning
 from board_pipeline.config import Config, PipelineError, load_yaml
 from board_pipeline.session import sha256
 
@@ -155,9 +155,13 @@ def round_lead(entry: dict, preferred_deg: float) -> tuple[dict, float]:
 
 
 def search_tilt_deg(s: dict) -> float:
-    """The tilt search's tilt (peg_search_options --tilt-deg, 4 deg when absent)."""
-    opts = [str(v) for v in s.get("peg_search_options") or []]
-    return float(opts[opts.index("--tilt-deg") + 1]) if "--tilt-deg" in opts else 4.0
+    """The tilt search's tilt: the last --tilt-deg of the hole's tilt_slide_args (peg_search takes the last), else
+    of peg_search_options, else 4 deg."""
+    for key in ("tilt_slide_args", "peg_search_options"):
+        opts = [str(v) for v in s.get(key) or []]
+        if "--tilt-deg" in opts:
+            return float(opts[len(opts) - 1 - opts[::-1].index("--tilt-deg") + 1])
+    return 4.0
 
 
 def slide_reachable(seed_q, tip_tcp, hole_xyz, lead: dict, slide_rad: float, s: dict, error_m: float) -> str | None:
@@ -215,6 +219,28 @@ def random_round_slide(seed_q, tip_tcp, hole_xyz, lead: dict, preferred_rad: flo
         rejected.append(f"{math.degrees(slide):+.0f} deg {why}")
     return preferred_rad, (f"round slide: preferred {math.degrees(preferred_rad):+.1f} deg; none of {tries} random "
                            f"directions kept the joints in their limits (last: {rejected[-1]})")
+
+
+def board_slide_note(seed_q, tip_tcp, hole_xyz, lead: dict, slide_rad: float, s: dict, error_m: float,
+                     board_deg: float) -> str:
+    """insert.hole_overrides.<hole>.slide_dir_board_deg: the slide fixed on the board must be reachable (as
+    random_round_slide checks its draws), else the board is placed wrong for it: PipelineError. What insert prints;
+    it warns of a slide along base x (2026-11-12: tilting about base y vibrated the wrist at ~45 Hz; base +y worked)."""
+    note = f"slide: {board_deg:+.0f} deg on the board = {math.degrees(slide_rad):+.1f} deg in base (fixed: slide_dir_board_deg)"
+    if seed_q is not None:
+        why = slide_reachable(seed_q, tip_tcp, hole_xyz, lead, slide_rad, s, error_m)
+        if why is not None:
+            raise PipelineError(f"the slide fixed on the board ({math.degrees(slide_rad):+.1f} deg in base) is not "
+                                f"reachable: {why}. Turn the board so this direction points along base +y (README)")
+    else:
+        note += "; its reach not checked (no approach joint angles)"
+    # From the base y LINE (2026-12-16: the switch either way round, its slide along base +y or -y; both tilt about
+    # base x, the vibration was tilting about base y)
+    off_y = abs(math.degrees(math.remainder(slide_rad - math.pi / 2, math.pi)))
+    if off_y > 45.0:
+        note += (f"; WARNING: {off_y:.0f} deg from base y (sliding along base x vibrated the wrist, 2026-11-12): "
+                 "turn the board so the slide points along base +y or -y")
+    return note
 
 
 # ---------------------------------------------------------------- belief
@@ -535,10 +561,11 @@ def move_to_hole(cfg: Config, s: dict, run_dir: Path, target_q: list[float], nam
 
 def lift(cfg: Config, s: dict, run_dir: Path, distance: float, name: str, tool=None,
          dq: list[float] | None = None, result: bool = False, to_z: float | None = None,
-         to_xy=None, upright: bool = False) -> bool:
+         to_xy=None, upright: bool = False, lean: list | None = None) -> bool:
     """peg_search lift: the tip straight up, down if negative (libfranka's joint position controller; stops if held
     back). Passes tool geometry, load, and joint offsets so NE_T_EE, gravity, and FK match the run. result: write
-    <name>.json (the start pose: after a release, where extract finds the peg again)."""
+    <name>.json (the start pose: after a release, where extract finds the peg again). lean: tuning.lean_args, so that
+    upright turns the leaning plug vertical, not the hand."""
     log = f"{CONTAINER_RUN_DIR}/{name}.csv"
     extra = ["--result", f"{CONTAINER_RUN_DIR}/{name}.json"] if result else []
     if to_z is not None:  # to a tip height (the travel heights) instead of a distance
@@ -548,8 +575,8 @@ def lift(cfg: Config, s: dict, run_dir: Path, distance: float, name: str, tool=N
     if upright:
         extra += ["--upright"]
     return robot_program(cfg, s, run_dir, "peg_search", [s["robot_ip"], "lift", log, "--lift-m", f"{distance:.5f}",
-                                                         *_tool_and_load_args(s, tool, dq), *_free_speed_args(s),
-                                                         *_backstop(s), *extra, "--yes"]) == 0
+                                                         *_tool_and_load_args(s, tool, dq), *(lean or []),
+                                                         *_free_speed_args(s), *_backstop(s), *extra, "--yes"]) == 0
 
 
 def release_width_mm(s: dict, tool=None, holes: dict | None = None, hole_name: str | None = None) -> float:
@@ -610,6 +637,20 @@ def _container(cfg: Config, script: str, timeout: float = 30.0) -> subprocess.Co
 def _pattern(text: str) -> str:
     """A pgrep/pkill -f pattern that does not match the `bash -c` running it ("[r]oslaunch ...")."""
     return shlex.quote(f"[{text[0]}]{text[1:]}")
+
+
+def record_report(run_dir: Path) -> None:
+    """Add this run's attempts (results, heights, forces) to <session>/report (tools/attempt_report.py, 2026-12-18).
+    The arm is done by then; a failure here only prints a note, the 1 kHz logs stay."""
+    pipeline_dir = Path(__file__).resolve().parents[1]
+    python = pipeline_dir / "sim_mujoco" / ".venv" / "bin" / "python"  # it has matplotlib
+    try:
+        done = subprocess.run(["nice", "-n", "10", str(python if python.exists() else sys.executable),
+                               str(pipeline_dir / "tools" / "attempt_report.py"), str(run_dir.parents[1]),
+                               "--run", run_dir.name], timeout=120, capture_output=True, text=True)
+        print((done.stdout + done.stderr).strip(), flush=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"note: the report was not updated ({e}); run pipeline/tools/attempt_report.py", flush=True)
 
 
 def _running(cfg: Config, text: str) -> bool:
@@ -884,13 +925,21 @@ def search_args(lead: dict, slide_rad: float, s: dict, pattern: str, error_m: fl
     else:
         args += ["--lines", 3, "--spiral-pitch", f"{lead['spiral_pitch_m']:.5f}",
                  "--spiral-radius", f"{lead['spiral_radius_m']:.5f}"]
+    # insert.hole_overrides.<hole>.tilt_slide_args: peg_search options for this hole's tilt search only (the DC
+    # jack's step-over over its housing and the lead-position line ends, 2026-12-10)
+    args += [str(v) for v in s.get("tilt_slide_args") or []]
     return args
 
 
 def touch_points(holes: dict, name: str, tool, board: np.ndarray, surface_z: float,
                  offset_m: float = 0.022) -> list[np.ndarray]:
     """Three flat-board points forming an L-triangle beside `name` (in base frame): between columns, between rows,
-    and diagonally in the clear inter-hole cell (>= 22 mm from every hole centre on the NIST board)."""
+    and diagonally in the clear inter-hole cell (>= 22 mm from every hole centre on the NIST board).
+    A hole with touch_points_m in holes.yaml ([[x, y], ...], board frame; the DC-jack demo's switch panel,
+    2026-12-10, where the L-triangle would leave the panel): those, in that order."""
+    listed = holes[name].get("touch_points_m")
+    if listed:
+        return [board @ np.array([float(x), float(y), surface_z, 1.0]) for x, y in listed]
     hx, hy = float(holes[name]["x_m"]), float(holes[name]["y_m"])
     sx = -1.0 if hx > 0.001 else 1.0
     sy = -1.0 if hy > 0.0 else 1.0
@@ -1008,6 +1057,10 @@ def _plunge_then_tilt(cfg: Config, s: dict, out: Path, drop_argv: list, common: 
         plane_args = (["--board-plane", *(f"{v:.6f}" for v in use_plane["point"]),
                        *(f"{v:.6f}" for v in use_plane["slope"])]
                       if use_plane is not None else ["--probe-points", "0"])
+        if use_plane is None and "--step-lift" in [str(v) for v in cur_common]:
+            # peg_search's step-over re-anchors on a step above a given plane (2026-12-10): level at the robot's board
+            plane_args = ["--board-plane", f"{float(touch_base[0]):.6f}", f"{float(touch_base[1]):.6f}",
+                          f"{board_z:.6f}", "0", "0"]
         argv = [s["robot_ip"], "tilt-slide", f"{CONTAINER_RUN_DIR}/attempt_{k}.csv", "--approach", f"{approach:.4f}",
                 *cur_common, "--board-z", f"{board_z:.6f}", *plane_args,
                 "--posture", "start", "--result", f"{CONTAINER_RUN_DIR}/attempt_{k}.json"]
@@ -1381,6 +1434,10 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
     if override:
         s = {**s, **override}
         print(f"insert: {args.hole} overrides (insert.hole_overrides): {override}")
+    # sessions/<session>/tuning.yaml (the DC-jack demo, 2026-12-16): the hand-tuned values, last
+    s, tuned = tuning.apply(s, tuning.load(session.path))
+    for line in tuned:
+        print(line)
     holes = load_yaml(cfg.path(cfg["holes"]))["holes"]
     if args.hole not in holes:
         raise PipelineError(f"unknown hole {args.hole!r}; `pipeline holes` lists them")
@@ -1444,6 +1501,14 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
     table_name, entry = hole_leads(cfg, holes, args.hole)
     shape = holes[args.hole]["shape"]
     preferred = args.slide_dir if args.slide_dir is not None else float(s["slide_dir_base_deg"])
+    board_slide = s.get("slide_dir_board_deg") if args.slide_dir is None else None
+    if board_slide is not None:
+        # insert.hole_overrides.<hole>.slide_dir_board_deg (the DC-jack demo, 2026-12-10): the slide along this
+        # direction on the board (the switch panel: from its flat metal onto the jack housing's side), whatever the
+        # board's yaw in base; --slide-dir still sets a base direction.
+        axis = board[:3, :3] @ np.array([math.cos(math.radians(float(board_slide))),
+                                         math.sin(math.radians(float(board_slide))), 0.0])
+        preferred = math.degrees(math.atan2(axis[1], axis[0]))
     error_m = search_error(s, entry)
     group = (s.get("lead_group") or {}).get(shape)
     if group is not None:  # insert.lead_group: this shape's leads of that group only (the L-shape's outer corner: 1)
@@ -1457,10 +1522,13 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
     candidates = [(sized_lead(l, float(entry["error_m"]), error_m, lag_margin_m=lag_margin), sl) for l, sl in candidates]
     lead, slide = candidates[0]
     slide_note = None
-    if shape == "round" and args.slide_dir is None and s.get("round_slide_random", True):
+    if shape == "round" and args.slide_dir is None and board_slide is None and s.get("round_slide_random", True):
         slide, slide_note = random_round_slide(extract_ik_seed(probe_argv), tool.tip_offset, hole_base[:3], lead,
                                                slide, s, error_m)
         candidates = [(lead, slide)]
+    elif board_slide is not None:
+        slide_note = board_slide_note(extract_ik_seed(probe_argv), tool.tip_offset, hole_base[:3], lead, slide, s,
+                                      error_m, float(board_slide))
     clearance_mm = float(holes[args.hole]["clearance_mm"])
     found_count = int(correction["holes"]) if correction is not None else 0
     in_hole_m, corner_in_note = corner_in_plan(lead, s, clearance_mm, found_count, shape=shape,
@@ -1599,7 +1667,8 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
     if slide_note:
         print(slide_note)
     print(f"start: the tip {height_mm:g} mm above the vision board; " +
-          ("one plunge, then the tilt search" if method == "plunge" else "one peck search" if method == "peck" else
+          (("board touches, then the tilt search" if no_plunge else "one plunge, then the tilt search")
+           if method == "plunge" else "one peck search" if method == "peck" else
            f"up to {attempts} attempts{', plunge first' if s.get('plunge', True) else ''}"))
 
     now = datetime.datetime.now()
@@ -1632,6 +1701,13 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
         print(f"\npeg_search, {'the peck search' if method == 'peck' else 'attempt 1'} (dry run, no connection):")
         if peg_search(cfg, s, out, [*dry[:2], f"{CONTAINER_RUN_DIR}/dry.csv", *dry[3:], "--dry-run"]) != 0:
             raise PipelineError("peg_search refused the options (above)")
+        if method == "plunge" and s.get("tilt_slide_args"):
+            # A hole with its own tilt search options (insert.hole_overrides.<hole>.tilt_slide_args: the DC-jack
+            # demo's step-over, 2026-12-11): those too, as attempt 1 would run them without the touches' plane.
+            print("\npeg_search, the tilt search (dry run, no connection; its board plane comes from the touches):")
+            if peg_search(cfg, s, out, [*first_argv[:2], f"{CONTAINER_RUN_DIR}/dry_tilt.csv", *first_argv[3:],
+                                        "--dry-run"]) != 0:
+                raise PipelineError("peg_search refused the tilt search's options (above)")
         shutil.rmtree(out, ignore_errors=True)
         print(f"\nlooks right? `pipeline insert --hole {args.hole}` moves the arm")
         return
@@ -1824,6 +1900,11 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
                     summary["found"] = found
             if summary.get("stopped"):
                 inserted = False
+            elif not s.get("release_hand", True):
+                # tuning.yaml release.release_plug: false: hold the plug, no open, no lift.
+                print("\n== inserted: the hand stays closed on the plug, the robot stays where it is ==")
+                summary["release"] = None
+                summary["kept_in_hand"] = True
             else:
                 # Up to the empty hand's travel height (insert.hand_travel_mm, where extract starts), else lift_m.
                 release_z = float(hole_base[2]) + hand_travel if hand_travel is not None else None
@@ -1852,6 +1933,7 @@ def run(session, args, probe_target, restart_launch: bool = True, raise_on_fail:
         (out / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
         if restart_launch:
             start_launch(cfg, s)
+        record_report(out)
     outcome = {"inserted": inserted, "stopped": summary.get("stopped"), "out": out, "summary": summary}
     if inserted and "stopped" not in summary:
         print(f"\ndone: {args.hole} inserted; results in {out}")

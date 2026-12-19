@@ -91,6 +91,82 @@ def fit_from_pose(view: Path, intr, T_cam_board_seed, rim_bias=None) -> dict | N
     return None if result is None else save_fit(view, result, "robot-seeded")
 
 
+HALF_TURN = np.diag([-1.0, -1.0, 1.0, 1.0])   # the board turned half way round about its own z
+
+
+def opening_support(view: Path, intr, poses) -> list[float] | None:
+    """For each T_cam_board: the median edge strength (gradient peak within 2 px along the edge normal) at the board
+    model's openings over that at its silhouette (the edges board_model.visible gives of "outline" and
+    "far_outline"). None when the model has no loop kinds (the NIST board's).
+
+    The DC-jack demo (2026-12-11): the switch panel's outline maps onto itself turned half way round, and the rim fit
+    scores only the edge points it finds, so a half-turned fit (its openings on flat metal) scores as well as the
+    right one (synthetic look views: 0.16 vs 0.13 px). Its openings' points, though, sit on no edge."""
+    kinds = getattr(board_model, "loop_kinds", None)
+    if kinds is None:
+        return None
+    use_camera(intr)
+    K, D = k_matrix(intr), np.asarray(intr[4:], float)
+    image = cv2.undistort(cv2.imread(str(view / "color.png")), K, D, newCameraMatrix=K)
+    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (0, 0), 1.6)
+    gx = cv2.Scharr(gray, cv2.CV_32F, 1, 0)
+    gy = cv2.Scharr(gray, cv2.CV_32F, 0, 1)
+    P3, N2, level, loop = board_model.build_levels()
+    kind = np.asarray(kinds())[loop]
+    silhouette = np.isin(kind, ["outline", "far_outline"])
+    out = []
+    for T in poses:
+        T = np.asarray(T, float)
+        seen = board_model.visible(P3, N2, level, loop, T[:3, :3], T[:3, 3])
+        uv, normal = fit_rims6.rim_points(P3[seen], N2[seen], T[:3, :3], T[:3, 3])
+        _, peak, _ = fit_rims6.edge_search(gx, gy, uv, normal, 2)
+        outline = float(np.median(peak[silhouette[seen]]))
+        out.append(float(np.median(peak[~silhouette[seen]])) / max(outline, 1e-9))
+    return out
+
+
+def half_turn(view: Path, intr, fit: dict, rim_bias=None, agrees=None, ratio: float = 1.5,
+              min_support: float = 0.5, max_shift_m: float = 0.010):
+    """The fit or the same pose turned half way round (refined), whichever has edges at the model's openings
+    (opening_support at least `min_support` and `ratio` times the other's); when neither does, the one `agrees` (a
+    callable on T_cam_board: the operator's placement) accepts, else the fit as found (the rim residual does not tell
+    them apart). The turned fit counts only if its refinement stayed within `max_shift_m` of the fit's centre and its
+    face within 5 deg of the fit's: the same panel, turned. Writes the choice to board_fit.json. Returns
+    (fit, report line), or (fit, None) for a model without openings.
+
+    Synthetic look views of the switch (pipeline/tools/switch_vision_check.py): 1.3-3.7 at the right pose, at most
+    0.06 at the half-turned one (a grey case); a panel whose openings show no edges (painted over): 0.2."""
+    T = np.asarray(fit["T_cam_board"], float)
+    turned = fit_from_pose(view, intr, T @ HALF_TURN, rim_bias)
+    if turned is not None:
+        U = np.asarray(turned["T_cam_board"], float)
+        same = (np.linalg.norm(U[:3, 3] - T[:3, 3]) <= max_shift_m
+                and float(U[:3, 2] @ T[:3, 2]) >= np.cos(np.radians(5.0)))
+        turned = turned if same else None
+    if turned is None:
+        # The case's silhouette is the same turned half way round (the board frame sits at its centre): without
+        # a refinement of its own (one with no edges at its openings can find too few points) the turned pose fits
+        # the silhouette as well as the fit does.
+        turned = {**fit, "T_cam_board": (T @ HALF_TURN).tolist()}
+    support = opening_support(view, intr, [T, turned["T_cam_board"]])
+    if support is None:
+        save_fit(view, fit, fit.get("mode", "depth-seeded"))
+        return fit, None
+    (a, b), cands = support, [(fit, "as found"), (turned, "turned half way round")]
+    if max(a, b) >= min_support and max(a, b) >= ratio * min(a, b):
+        pick = 0 if a >= b else 1
+        why = "edges at its openings"
+    elif agrees is not None and agrees(T) != agrees(np.asarray(turned["T_cam_board"])):
+        pick = 0 if agrees(T) else 1
+        why = "openings unclear: the placement (eye_in_hand.board_x_base)"
+    else:
+        pick, why = 0, "openings unclear, no placement given: as found"
+    chosen, name = cands[pick]
+    save_fit(view, chosen, "depth-seeded")
+    return chosen, (f"half turn: openings' edges {a:.2f} (as found) vs {b:.2f} (turned) of the silhouette's, rim "
+                    f"mad {fit['mad_px']:.3f} vs {turned['mad_px']:.3f} px: {name} ({why})")
+
+
 def overlay(view: Path, intr, T_cam_board, out: Path) -> None:
     """Fitted rims drawn on the undistorted image (green top, red floor), half size."""
     K, D = k_matrix(intr), np.asarray(intr[4:], float)

@@ -10,9 +10,10 @@
 
 paths:
   sessions: sessions                         # must be inside the workspace
-  # pose-refinement checkout with its .venv; default: next to the workspace.
+  # The vision module with its .venv, in this repository. Its boardpose/board_model.py is the switch's back
+  # panel; the NIST board's model is board_model_nist.py there.
   # The environment variable PIPELINE_POSE_REFINEMENT overrides this.
-  pose_refinement: ../pose-refinement
+  pose_refinement: pose-refinement
 
 docker:
   container: franka_ros                      # see docker/compose.yaml

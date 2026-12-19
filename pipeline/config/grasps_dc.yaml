@@ -1,0 +1,57 @@
+# The DC-jack demo (2026-12-11): config/grasps.yaml (extract_grasps.py, v3 fingers) plus the plug.
+#
+# holes.dc_jack: the DC plug in the v3 V-block (pipeline grasp dc_jack; hole_tool / grasp_width_mm read these
+# per-hole keys over the round shape's).
+#   the V-block (60 deg V, apex 20 mm deep, 10 mm pusher tongue) holds a cylinder of diameter d with
+#     grasp_width_mm = 1.5 d - 10 and its axis y_m = 15 - d / 4 mm from the TCP axis
+#   (the NIST round peg, d 12: 8 mm and 12 mm, as shapes.round).
+#   MEASURED 2026-12-16 (caliper): sleeve 5.42 mm, 9.32 mm long, bore 2.19 mm (a 5.5 x 2.1 plug); collar 8.13 mm
+#   behind the sleeve; body 9.0 mm where the fingers hold it, tapering; 34.5 mm from the sleeve's face to the body's
+#   back edge; cable flexible, 1.8 x 3.6 mm. d = 9.0: 3.5 mm, 12.75 mm. The body tapers, so it may sit deeper in the
+#   V: grasp accepts any width from 0.5 mm up to this + 1 mm.
+#   z_m: the plug's tip (the sleeve's face) below the TCP: NOT measured (the plug sits loosely in the fingers);
+#   pivot_calibration measures it. The pipeline refuses a measured tip more than 5 mm from these values in radius
+#   or z: after the pivot, write its tip_in_tcp_m here (x, y, z) so later sessions start from it.
+#   2026-12-18: the body wrapped in tape (it sits better in the V): measured grasp width 8.37 mm, so by the
+#   formulas above d = 12.25 and the axis 11.94 mm (bare plug: 3.5 / 12.75 mm).
+#   yaw_period_deg 0: round, any turn.
+#
+# Peg frame: the peg's own hole frame (holes.yaml convention: circle centre /
+# polygon area centroid, x = outward normal of the longest flat), origin at the
+# peg tip, z along the peg away from the tip. With the peg centred in a hole it
+# coincides with that hole's frame, raised to the tip.
+#
+# shapes.<shape>.tcp: panda_hand_tcp in the peg frame,
+#     T_peg_tcp = Trans(x_m, y_m, z_m) @ Rz(yaw_deg) @ Rx(180 deg)
+#   yaw_period_deg: peg symmetry; the hand may turn by any multiple (0 = any yaw).
+#   grasp_width_mm: gripper width once the peg is seated in the V (+-0.3 mm).
+# holes.<hole>: centred peg origin in the hole frame (x_m, y_m). Non-zero only
+#   for the L, whose clearance offset moves the polygon centroid.
+shapes:
+  round: {grasp_width_mm: 8.000, yaw_period_deg: 0, tcp: {x_m: 0.000000, y_m: 0.012000, z_m: 0.039000, yaw_deg: 0.0000}}
+  hexagon: {grasp_width_mm: 15.500, yaw_period_deg: 60, tcp: {x_m: -0.010750, y_m: 0.000000, z_m: 0.039000, yaw_deg: 90.0000}}
+  triangle: {grasp_width_mm: 5.000, yaw_period_deg: 120, tcp: {x_m: 0.012500, y_m: 0.000000, z_m: 0.039000, yaw_deg: -90.0000}}
+  rectangle: {grasp_width_mm: 15.660, yaw_period_deg: 180, tcp: {x_m: -0.009287, y_m: -0.005915, z_m: 0.039000, yaw_deg: 120.0000}}
+  l_shape: {grasp_width_mm: 22.419, yaw_period_deg: 360, tcp: {x_m: -0.010129, y_m: 0.008561, z_m: 0.039000, yaw_deg: 30.0000}}
+holes:
+  round_c3mm: {x_m: 0.000000, y_m: 0.000000}
+  round_c1mm: {x_m: 0.000000, y_m: 0.000000}
+  round_c0p2mm: {x_m: 0.000000, y_m: 0.000000}
+  round_c0p03mm: {x_m: 0.000000, y_m: 0.000000}
+  hexagon_c3mm: {x_m: 0.000000, y_m: 0.000000}
+  hexagon_c1mm: {x_m: 0.000000, y_m: 0.000000}
+  hexagon_c0p2mm: {x_m: 0.000000, y_m: 0.000000}
+  hexagon_c0p03mm: {x_m: 0.000000, y_m: 0.000000}
+  triangle_c3mm: {x_m: 0.000000, y_m: 0.000000}
+  triangle_c1mm: {x_m: 0.000000, y_m: 0.000000}
+  triangle_c0p2mm: {x_m: 0.000000, y_m: 0.000000}
+  triangle_c0p03mm: {x_m: 0.000000, y_m: 0.000000}
+  rectangle_c3mm: {x_m: 0.000000, y_m: 0.000000}
+  rectangle_c1mm: {x_m: 0.000000, y_m: 0.000000}
+  rectangle_c0p2mm: {x_m: 0.000000, y_m: 0.000000}
+  rectangle_c0p03mm: {x_m: 0.000000, y_m: 0.000000}
+  l_shape_c3mm: {x_m: 0.000446, y_m: 0.000438}
+  l_shape_c1mm: {x_m: 0.000147, y_m: 0.000144}
+  l_shape_c0p2mm: {x_m: 0.000029, y_m: 0.000029}
+  l_shape_c0p03mm: {x_m: 0.000009, y_m: 0.000009}
+  dc_jack: {x_m: 0.000000, y_m: 0.000000, grasp_width_mm: 8.370, yaw_period_deg: 0, tcp: {x_m: 0.000000, y_m: 0.011940, z_m: 0.025000, yaw_deg: 0.0000}}

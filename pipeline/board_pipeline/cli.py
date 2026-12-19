@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from board_pipeline import campaign, diagnose, extract, eye_in_hand, grasp, insert, panda, ros, stationary
+from board_pipeline import (campaign, diagnose, extract, eye_in_hand, find, grasp, insert, panda, paper, ros,
+                            stationary)
 from board_pipeline.config import SETUPS, Config, PipelineError, load_yaml
 from board_pipeline.session import (BOARD_POSE, CALIBRATION, REUSED, Context, Session,
                                     run_stage, step_status)
@@ -37,8 +38,11 @@ def _holes(cfg: Config) -> dict:
 # ------------------------------------------------------------------ commands
 def cmd_new(cfg: Config, args) -> None:
     source = Session.open(cfg, args.calib_from) if args.calib_from else None
-    session = Session.create(cfg, args.setup, args.name, source)
+    overlays = [cfg.path(o) for o in (getattr(args, "overlay", None) or [])]
+    session = Session.create(cfg, args.setup, args.name, source, overlays)
     print(f"created session {session.name} ({args.setup}) and made it current")
+    for overlay in overlays:
+        print(f"  settings overlay: {overlay}")
     print(f"  {session.path}")
     if source:
         print(f"  calibration reused from {source.name}; next: `pipeline locate`")
@@ -250,6 +254,14 @@ def cmd_probe(cfg: Config, args) -> None:
         print(f"\nlooks right? `pipeline probe --hole {args.hole}` moves the arm")
 
 
+def cmd_find(cfg: Config, args) -> None:
+    find.run(Session.open(cfg, args.session), args, _probe_target)
+
+
+def cmd_paper(cfg: Config, args) -> None:
+    paper.run(Session.open(cfg, args.session), args, _probe_target)
+
+
 def cmd_insert(cfg: Config, args) -> None:
     insert.run(Session.open(cfg, args.session), args, _probe_target)
 
@@ -319,7 +331,7 @@ def cmd_grasp(cfg: Config, args) -> None:
                             "(round, hexagon, triangle, rectangle or l_shape)")
     holes = _holes(cfg)
     shape = holes[name]["shape"] if name in holes else name  # a hole name means its peg
-    close_on_peg(cfg, shape, args.force, args.epsilon)
+    close_on_peg(cfg, shape, args.force, args.epsilon, hole_name=name if name in holes else None)
 
 
 # The hand through robot_session's libfranka `gripper` program, as insert and extract: no robot.launch needed (the
@@ -329,10 +341,12 @@ WIDTH_MARGIN_MM = 1.0  # pegs sit deeper in the printed V than the CAD width say
 EMPTY_HAND_MM = 0.5    # fingers closer than this have nothing between them
 
 
-def close_on_peg(cfg: Config, shape: str, force: float = 20.0, epsilon_mm: float | None = None) -> float:
+def close_on_peg(cfg: Config, shape: str, force: float = 20.0, epsilon_mm: float | None = None,
+                 hole_name: str | None = None) -> float:
     """Close the hand on the peg of this shape; the finger width, mm. epsilon_mm None: close until the fingers clamp
-    and accept anything up to the CAD width + 1 mm; else the width must be within CAD +- epsilon_mm."""
-    width = grasp.grasp_width_mm(cfg, shape)
+    and accept anything up to the CAD width + 1 mm; else the width must be within CAD +- epsilon_mm. hole_name: that
+    hole's own grasp width when grasps.yaml has one (the DC-jack demo's plug)."""
+    width = grasp.grasp_width_mm(cfg, shape, hole_name)
     if epsilon_mm is None:
         low, high, target = EMPTY_HAND_MM, width + WIDTH_MARGIN_MM, CLOSE_TO_MM
         print(f"closing the hand on the {shape} peg until it clamps (accepted up to {high:.2f} mm, "
@@ -558,6 +572,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--setup", choices=SETUPS, required=True)
     p.add_argument("--calib-from", metavar="SESSION",
                    help="reuse that session's calibration (cameras not moved since)")
+    p.add_argument("--overlay", metavar="YAML", action="append",
+                   help="settings over the template's (mappings merged, other values replaced; repeatable), e.g. "
+                        "pipeline/config/dc_demo.yaml for the DC-jack demo")
     p.set_defaults(func=cmd_new)
 
     p = sub.add_parser("use", help="make another session current")
@@ -655,6 +672,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true",
                    help="validate the probe target and peg_search's options; no motion, no robot connection")
     p.set_defaults(func=cmd_insert)
+
+    p = sub.add_parser(
+        "find", help="DC jack: find the hole with the plug and stay there (never plugs in, never opens the hand)",
+        description="4 light touches on the jack's black housing, then a flat search from its bottom strip; found: the "
+                    "robot stays, Enter lifts it. Values: the session's tuning.yaml, flat_search.")
+    p.add_argument("--hole", required=True, help="dc_jack")
+    p.add_argument("--touch-only", action="store_true", help="only the 4 touches, then up")
+    p.add_argument("--dry-run", action="store_true", help="check the options; no motion, no robot connection")
+    p.set_defaults(func=cmd_find)
+
+    p = sub.add_parser(
+        "paper", help="paper data: the switch in 10 places; locate it, check by hand, find the hole",
+        description="One run per placement of the switch, continued where it stopped. Data: sessions/paper_<date>/ "
+                    "(README.md, trials.csv, attempts.csv, photos.csv, SUMMARY.md, trial_NN/).")
+    p.add_argument("--summary", action="store_true", help="only rebuild the CSV files and SUMMARY.md; no motion")
+    p.add_argument("--auto", action="store_true",
+                   help="no Enter before the moves: the switch already stands in its new place, the arm starts at once; "
+                        "Enter comes back only after an attempt that stopped on a force, and for the hand check at the end")
+    p.add_argument("--insert-again", type=float, default=None, metavar="MM",
+                   help="only plug in once more at the last placement's found hole, MM deeper than before (0-2); the "
+                        "switch has not moved, the plug is out and raised")
+    p.set_defaults(func=cmd_paper)
 
     p = sub.add_parser(
         "extract", help="pull a peg out of a hole with the empty hand: roof onto the peg top, grasp, compliant pull",

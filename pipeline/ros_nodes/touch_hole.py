@@ -123,7 +123,8 @@ def main():
         result = None
     finally:
         if was_running:
-            input('\nRelease the guiding buttons and let go of the arm, then press Enter to hold it '
+            input(spec.get('release_prompt') or
+                  '\nRelease the guiding buttons and let go of the arm, then press Enter to hold it '
                   'again (the peg can stay in the hole) > ')
             if switch_controller(start=[MOTION_CONTROLLER]):
                 print(f'{MOTION_CONTROLLER} running again')

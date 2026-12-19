@@ -1,0 +1,28 @@
+# The DC-jack demo (2026-12-11): the TP-Link TL-SG1005P's back panel as the "board"
+# (dimensions read from its CAD with pipeline/tools/switch_model.py).
+#
+# Board frame (the vision model's, pose-refinement boardpose/switch_model): the back panel's outer face is
+# z = surface_z_m (0.025: the NIST board's, so every z convention of the pipeline holds), z out of the panel,
+# x along the panel's 100 mm, y across its 25.2 mm, origin at the panel's centre 25 mm behind its face.
+# From the CAD: x = -x_cad, y = z_cad - 12.6 mm, z = y_cad - 25 mm (the panel at y_cad = 50 mm).
+# The jack: its barrel's axis at (23.100, 0.392) mm; its black housing x 18.8..27.4, y -5.91..4.69 mm,
+# 0.2 mm above the panel in the CAD (0.47-0.75 mm on the real one, uneven, measured 2026-12-16), standing in the
+# panel's opening x 18.5..27.7, y -6.1..5.4 mm; barrel 6.49 mm, 10.5 mm deep; centre pin 2.0 mm, its
+# 1 mm dome flush with the housing's top; contact spring from 4.7 mm down.
+#
+# dc_jack: the plug's 5.5 mm sleeve (5.42 mm measured) in the 6.49 mm barrel: clearance 1.0 mm (round, any yaw).
+# touch_points_m (board frame, in this order; insert.touch_points): the board-plane touches on the flat
+# metal: beside the jack toward the lock slot (x 33.7) and two 13 mm before it on the slide's side,
+# 5 mm either side of the slide line; the plug's 2.75 mm face then stays 3.2 mm or more from the jack's
+# opening and the lock slot and 4.8 mm from the panel's edges (room for vision's error).
+# `pipeline find` (2026-12-18): housing_corners_m, the plug's centre over the corners of the jack's black housing (the
+# touches giving its height and tilt); flat_slide_dir_board_deg, the flat slide from its wide bottom strip (y -5.91 to the
+# barrel's mouth at -3.0, 2.9 mm of flat plastic) along +y over the barrel.
+# 2026-12-18 17:1x: the touches 1.5 mm nearer the centre in x and y (they were on the corners themselves, x 18.8/27.4,
+# y -5.91/4.69): with the camera 3 mm off, one slipped off the square twice.
+surface_z_m: 0.0250
+holes:
+  dc_jack: {shape: round, clearance_mm: 1.0, x_m: 0.023100, y_m: 0.000392, yaw_deg: 0.00,
+            touch_points_m: [[0.0337, 0.0], [0.0100, -0.0050], [0.0100, 0.0050]],
+            housing_corners_m: [[0.0203, -0.00441], [0.0259, -0.00441], [0.0259, 0.00319], [0.0203, 0.00319]],
+            flat_slide_dir_board_deg: 90.0}

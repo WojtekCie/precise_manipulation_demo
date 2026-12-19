@@ -537,8 +537,10 @@ def _target(session: Session, holes: dict, name: str, tip_from: str | None):
 
 
 def touch_hole(session: Session, holes: dict, name: str, tip_from: str | None, run: Path,
-               label: str, instructions: str, reference_yaw: float | None = None) -> dict | None:
-    """One hand-guided touch of a hole; the record, or None when the operator stopped."""
+               label: str, instructions: str, reference_yaw: float | None = None,
+               spec_extra: dict | None = None) -> dict | None:
+    """One hand-guided touch of a hole; the record, or None when the operator stopped. spec_extra: more keys for
+    touch_hole.py (release_prompt)."""
     cal = _calibration(session)
     board, board_file = _board(session)
     tool, source, target, nominal = _target(session, holes, name, tip_from)
@@ -550,7 +552,7 @@ def touch_hole(session: Session, holes: dict, name: str, tip_from: str | None, r
         "tip_offset_tcp_m": tool.tip_offset.tolist(),
         "target_nominal_m": (nominal @ np.r_[tool.point, SURFACE_Z, 1.0])[:3].tolist(),
         "board_rotation": nominal[:3, :3].tolist(),
-        "reference_yaw_deg": reference_yaw}, indent=2))
+        "reference_yaw_deg": reference_yaw, **(spec_extra or {})}, indent=2))
     try:
         ros.run(session.cfg, ["python3", ros.container_path(session.cfg, TOUCH_NODE),
                               ros.container_path(session.cfg, spec), ros.container_path(session.cfg, result)],

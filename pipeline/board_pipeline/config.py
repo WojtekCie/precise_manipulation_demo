@@ -24,6 +24,15 @@ def load_yaml(path: Path) -> dict:
         raise PipelineError(f"cannot read {path}: {error}") from error
 
 
+def deep_merge(base: dict, over: dict) -> dict:
+    """base with over's keys: mappings merged key by key, anything else (lists too) replaced (`pipeline new --overlay`,
+    the DC-jack demo 2026-12-11)."""
+    out = dict(base)
+    for key, value in (over or {}).items():
+        out[key] = deep_merge(out[key], value) if isinstance(value, dict) and isinstance(out.get(key), dict) else value
+    return out
+
+
 class Config:
     def __init__(self, data: dict):
         self.data = data

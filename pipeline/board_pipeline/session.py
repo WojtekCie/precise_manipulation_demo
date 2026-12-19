@@ -34,7 +34,7 @@ from typing import Callable
 
 import yaml
 
-from board_pipeline.config import SETUPS, Config, PipelineError, load_yaml
+from board_pipeline.config import SETUPS, Config, PipelineError, deep_merge, load_yaml
 
 DONE = ".done"
 CALIBRATION = "calibration.json"
@@ -86,7 +86,8 @@ class Session:
         return cls(path)
 
     @classmethod
-    def create(cls, cfg: Config, setup: str, name: str | None, calib_from: "Session | None") -> "Session":
+    def create(cls, cfg: Config, setup: str, name: str | None, calib_from: "Session | None",
+               overlays: "list[Path] | None" = None) -> "Session":
         if setup not in SETUPS:
             raise PipelineError(f"setup must be one of {SETUPS}")
         cfg.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -105,11 +106,17 @@ class Session:
                 raise PipelineError(f"{calib_from.name} is a {calib_from.cfg.setup} session, not {setup}")
             if not (calib_from.path / CALIBRATION).exists():
                 raise PipelineError(f"{calib_from.name} has no {CALIBRATION}; run `pipeline calibrate` there first")
-        path.mkdir()
         data = dict(cfg.data)
+        for overlay in overlays or []:  # `pipeline new --overlay`: settings over the template's, in order
+            loaded = load_yaml(overlay)
+            if not isinstance(loaded, dict):
+                raise PipelineError(f"{overlay}: not a mapping of settings")
+            data = deep_merge(data, loaded)
+        path.mkdir()
         data["setup"] = setup
+        note = "".join(f"# Overlay: {overlay}\n" for overlay in overlays or [])
         (path / "config.yaml").write_text(
-            f"# Settings snapshot for session {name}, created {datetime.now():%Y-%m-%d %H:%M}.\n"
+            f"# Settings snapshot for session {name}, created {datetime.now():%Y-%m-%d %H:%M}.\n" + note
             + yaml.safe_dump(data, sort_keys=False))
         session = cls(path)
         if calib_from is not None:
