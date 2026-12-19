@@ -206,6 +206,14 @@ def _associate_edges(gx, gy, P3, N2, lvl, loop, pose, search_halfwidth,
     if is_usable.sum() < MIN_RIM_POINTS:
         return None
 
+    # The DC-jack demo (2026-12-11): with board_model.MIN_PEAK_FRACTION, first drop the points whose peak is under
+    # that fraction of the strong edges' (the 90th percentile): an opening with no contrast (a black case's) has
+    # only noise there, which the fit can match anywhere (a blank synthetic panel drifted 8.6 mm in depth).
+    min_peak = getattr(board_model, "MIN_PEAK_FRACTION", None)
+    if min_peak:
+        is_usable &= peak >= min_peak * np.percentile(peak[is_usable], 90)
+        if is_usable.sum() < MIN_RIM_POINTS:
+            return None
     # Drop the weakest quarter: a rim point on a faint gradient is a worse
     # observation than no observation at all.
     is_usable &= peak >= np.percentile(peak[is_usable], 25)
@@ -254,6 +262,18 @@ def fit_view(view_dir, topk=20, two_level=True, verbose=False,
 
     best, binfo, bscore = None, None, np.inf
     refined_candidates = []
+    # The DC-jack demo (2026-12-11): a candidate's face must stand where depth saw something raised (seed_board's
+    # raised blobs): its centre within board_model.ELEVATED "face_tol_m" of a blob's height and "centre_tol_m" of
+    # its centroid in the table's plane. The switch's few edges let a wrong basin fit well: the box's silhouette
+    # mistaken for its panel (31 mm nearer), a half-turned box sunk 38 mm, one slid 45 mm along, one run off to 17 m.
+    elevated = getattr(board_model, "ELEVATED", None)
+    blob_heights = [b[0] for b in sinfo.get("raised_blobs") or []]
+    if elevated and blob_heights:
+        plane_point, plane_up = np.asarray(sinfo["plane_point"]), np.asarray(sinfo["plane_up"])
+        plane_axes = np.asarray(sinfo["plane_axes"])[:, :2]
+        blob_uv = np.asarray(sinfo["raised_blob_uv"])
+        face_tol = float(elevated.get("face_tol_m", 0.020))
+        centre_tol = float(elevated.get("centre_tol_m", 0.020))
     for candidate_index, (score, T) in enumerate(cands, start=1):
         if progress is not None:
             progress(f"subpixel rim refinement {candidate_index}/{len(cands)}")
@@ -272,6 +292,18 @@ def fit_view(view_dir, topk=20, two_level=True, verbose=False,
                                    "mad_px": info["mad_px"],
                                    "rms_px": info["rms_px"],
                                    "n": info["n"]})
+        if elevated and blob_heights:
+            face = candidate_R @ np.array([0.0, 0.0, board_model.Z_TOP]) + candidate_t
+            height = float((face - plane_point) @ plane_up)
+            across = np.linalg.norm(blob_uv - (face - plane_point) @ plane_axes, axis=1)
+            fits = [(abs(height - h), d) for h, d in zip(blob_heights, across) if abs(height - h) <= face_tol]
+            refined_candidates[-1]["face_off_depth_m"] = round(min(abs(height - h) for h in blob_heights), 4)
+            if not fits or min(d for _, d in fits) > centre_tol:
+                if verbose:
+                    print(f"      chamfer {score:5.2f} -> mad {info['mad_px']:5.2f}: face not on a raised blob "
+                          f"({refined_candidates[-1]['face_off_depth_m'] * 1e3:.0f} mm in height, "
+                          f"{float(across.min()) * 1e3:.0f} mm in the plane), dropped")
+                continue
         if verbose:
             print(f"      chamfer {score:5.2f} -> mad {info['mad_px']:5.2f} "
                   f"n {info['n']:4d}")

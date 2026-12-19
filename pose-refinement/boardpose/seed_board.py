@@ -163,6 +163,9 @@ def edge_distance_transform(img, lo=20, hi=60, blur=1.6):
 # put every candidate at the wrong scale -- a 25 mm error at 430 mm standoff is
 # a 6% size error, far more than the chamfer basin tolerates.
 H_RANGE = np.arange(-0.010, 0.0551, 0.008)
+# The DC-jack demo (2026-12-11): the board model may give its own range (the switch's panel stands ~100 mm above the
+# table) and an ELEVATED seed (elevated_blobs below).
+H_RANGE = getattr(board_model, "H_RANGE", H_RANGE)
 BRIGHT_SEED_H_RANGE = np.arange(-0.070, 0.0601, 0.008)
 
 
@@ -353,6 +356,17 @@ def search(dt, Rp, tp, n, yaw_step=2.0, uv_span=0.16, uv_step=0.010,
     pts2, _, lid = board_model.build()
     sel = np.linspace(0, len(pts2) - 1, n_pts).astype(int)
     P = board_model.pts3(pts2[sel])                       # n_pts x 3
+    seen = lambda yaw, u, v, h: P  # noqa: E731
+    if getattr(board_model, "SEED_SILHOUETTE", False):
+        # The DC-jack demo (2026-12-11): the switch's edges as the camera sees them at each yaw (board_model.visible:
+        # per side of the case, the panel's edge or the case's far edge), from all levels at the same density.
+        P3, N2, lvl, loop = board_model.build_levels()
+        sel = np.linspace(0, len(P3) - 1, int(round(n_pts * len(P3) / len(pts2)))).astype(int)
+        P3, N2, lvl, loop = P3[sel], N2[sel], lvl[sel], loop[sel]
+
+        def seen(yaw, u, v, h):
+            R, t = pose_on_plane(yaw, u, v, h, Rp, tp, n)
+            return P3[board_model.visible(P3, N2, lvl, loop, R, t)]
 
     Hh, W = dt.shape
     us = np.arange(-uv_span, uv_span + 1e-9, uv_step) + uv_center[0]
@@ -367,7 +381,7 @@ def search(dt, Rp, tp, n, yaw_step=2.0, uv_span=0.16, uv_step=0.010,
     for yaw_index, yaw in enumerate(yaws):
         if progress is not None and yaw_index % report_every == 0:
             progress(f"seed grid {yaw_index / len(yaws):.0%}")
-        rotated = P @ _yaw_rotation(Rp, yaw).T            # n_pts x 3
+        rotated = seen(yaw, uv_center[0], uv_center[1], float(np.mean(h_range))) @ _yaw_rotation(Rp, yaw).T
         for height in h_range:
             centres = base + height * n
             score = _score_uv_grid(dt, rotated, centres, W, Hh)
@@ -399,8 +413,9 @@ def search(dt, Rp, tp, n, yaw_step=2.0, uv_span=0.16, uv_step=0.010,
     for candidate_index, (s_, yaw, u, v, h) in enumerate(coarse):
         if progress is not None and candidate_index % max(1, len(coarse) // 10) == 0:
             progress(f"seed polish {candidate_index / len(coarse):.0%}")
-        loc, _ = local_uv(dt, P, Rp, tp, n, (yaw, u, v, h))
-        par, cost = polish(dt, P, Rp, tp, n, loc)
+        P_seen = seen(yaw, u, v, h)
+        loc, _ = local_uv(dt, P_seen, Rp, tp, n, (yaw, u, v, h))
+        par, cost = polish(dt, P_seen, Rp, tp, n, loc)
         if np.isfinite(cost):
             pol.append((cost, par[0], par[1], par[2], par[3]))
     pol.sort(key=lambda c: c[0])
@@ -465,6 +480,49 @@ def _bright_board_seed(image, depth, Rp, tp):
     return plane_coordinates[:2], [round(float(centre[0])), round(float(centre[1]))]
 
 
+def elevated_blobs(depth, Rp, tp, n, settings):
+    """Where something stands well above the table (the DC-jack demo's switch, 2026-12-11): the depth pixels
+    settings["min_m"]..["max_m"] above the table's plane, in blobs of a plausible area (settings["area_m2"] times
+    settings["area_factors"]). Returns [(u, v, height_m, area_m2, centre_px)], nearest the image centre first,
+    at most settings["max_blobs"]; (u, v) the blob's centroid in the plane frame, height its median above the plane.
+    """
+    d = depth[::DOWN, ::DOWN].astype(np.float64) / 1000.0
+    rows, cols = d.shape
+    ys, xs = np.nonzero((d > 0.15) & (d < 1.5))
+    z = d[ys, xs]
+    P = np.stack([(xs * DOWN - K_4K[0, 2]) / K_4K[0, 0] * z,
+                  (ys * DOWN - K_4K[1, 2]) / K_4K[1, 1] * z, z], 1)
+    height = (P - tp) @ n
+    raised = (height > settings["min_m"]) & (height < settings["max_m"])
+    mask = np.zeros((rows, cols), np.uint8)
+    mask[ys[raised], xs[raised]] = 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel), cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, centres = cv2.connectedComponentsWithStats(mask)
+    index = np.full((rows, cols), -1, np.int64)
+    index[ys, xs] = np.arange(len(ys))
+    lo, hi = (settings["area_m2"] * f for f in settings["area_factors"])
+    found = []
+    for label in range(1, count):
+        members = index[labels == label]
+        members = members[members >= 0]
+        if len(members) < 20:
+            continue
+        zz = P[members, 2]
+        # each pixel covers (DOWN z / f)^2 of a surface facing the camera
+        area = float(np.sum((DOWN * zz / K_4K[0, 0]) * (DOWN * zz / K_4K[1, 1])))
+        if not lo <= area <= hi:
+            continue
+        q = P[members]
+        uv = (q - tp) @ Rp[:, :2]
+        centre_px = np.array([centres[label][0] * DOWN, centres[label][1] * DOWN])
+        off_centre = float(np.hypot(*(centre_px - K_4K[:2, 2])))
+        found.append((off_centre, float(np.median(uv[:, 0])), float(np.median(uv[:, 1])),
+                      float(np.median(height[members])), area, centre_px.round().astype(int).tolist()))
+    found.sort(key=lambda f: f[0])
+    return [f[1:] for f in found[:int(settings["max_blobs"])]]
+
+
 def seed_view(view_dir, topk=20, yaw_step=2.0, uv_step=0.010,
               uv_span=0.16, progress=None, bright_seed=False,
               bright_uv_span=0.18):
@@ -498,9 +556,27 @@ def seed_view(view_dir, topk=20, yaw_step=2.0, uv_step=0.010,
                           newCameraMatrix=K_4K.astype(np.float32))
     dt = edge_distance_transform(img_u)
 
-    cands = search(dt, Rp, tp, nn, topk=topk, yaw_step=yaw_step,
-                   uv_step=uv_step, uv_span=search_span, progress=progress,
-                   uv_center=uv_center, h_range=height_range)
+    elevated = getattr(board_model, "ELEVATED", None)
+    blobs = elevated_blobs(depth, Rp, tp, nn, elevated) if elevated and not bright_seed else []
+    if elevated and not bright_seed:
+        print("  seed: " + ("; ".join(f"raised blob {area * 1e6:.0f} mm^2, {h * 1e3:.0f} mm above the table at "
+                                      f"px ({c[0]}, {c[1]})" for u, v, h, area, c in blobs)
+                            if blobs else "nothing raised above the table of the board's size; whole-plane search")
+              + f" (plane inliers {inl:.2f})", flush=True)
+    if blobs:
+        # Each blob's neighbourhood: its centroid +-uv_span_m, the board's origin Z_TOP below the blob's top
+        # (+h_span_m: the depth's own offset from the colour image's scale, ~27 mm on the NIST board).
+        cands = []
+        for u, v, h, area, c in blobs:
+            span = np.arange(elevated["h_span_m"][0], elevated["h_span_m"][1] + 1e-9, 0.008)
+            cands += search(dt, Rp, tp, nn, topk=topk, yaw_step=yaw_step, uv_step=uv_step,
+                            uv_span=elevated["uv_span_m"], progress=progress, uv_center=(u, v),
+                            h_range=h - board_model.Z_TOP + span)
+        cands = sorted(cands, key=lambda c: c[0])[:topk]
+    else:
+        cands = search(dt, Rp, tp, nn, topk=topk, yaw_step=yaw_step,
+                       uv_step=uv_step, uv_span=search_span, progress=progress,
+                       uv_center=uv_center, h_range=height_range)
     Ts = []
     for s_, yaw, u, v, h in cands:
         R, t = pose_on_plane(yaw, u, v, h, Rp, tp, nn)
@@ -509,6 +585,10 @@ def seed_view(view_dir, topk=20, yaw_step=2.0, uv_step=0.010,
     return Ts, {"plane_inlier_frac": round(inl, 3),
                 "plane_normal": [round(float(q), 4) for q in nn],
                 "bright_seed_px": bright_center_px,
+                "raised_blobs": [[round(h, 4), round(area * 1e6), c] for u, v, h, area, c in blobs],
+                "raised_blob_uv": [[round(u, 4), round(v, 4)] for u, v, h, area, c in blobs],
+                "plane_point": [float(q) for q in tp], "plane_up": [float(q) for q in nn],
+                "plane_axes": Rp.tolist(),
                 "n_cand": len(Ts),
                 "best_chamfer": round(cands[0][0], 2) if cands else None}
 
