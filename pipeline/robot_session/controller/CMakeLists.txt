@@ -27,6 +27,15 @@ target_link_libraries(policy_test Eigen3::Eigen Threads::Threads)
 add_executable(tilt_slide_test tilt_slide_test.cpp)
 target_link_libraries(tilt_slide_test Eigen3::Eigen)
 
+# The tilt-slide state machine against a geometric plant of the DC-jack demo (2026-12-11; no robot):
+# ./dc_jack_test [--trace | --record <csv> [housing along across mu depth hold spring] | --sweep [housing mm] | --mc <runs> <seed> | --capture | --table]
+add_executable(dc_jack_test dc_jack_test.cpp)
+target_link_libraries(dc_jack_test Eigen3::Eigen)
+
+# The flat search for the DC jack (tilt_slide.h find_only, 2026-12-18; no robot): ./flat_find_test [--mc <runs> <seed>]
+add_executable(flat_find_test flat_find_test.cpp)
+target_link_libraries(flat_find_test Eigen3::Eigen)
+
 # Move to the home joint configuration (internal joint position controller): ./move_home <ip>
 add_executable(move_home move_home.cpp)
 target_link_libraries(move_home Franka::Franka)

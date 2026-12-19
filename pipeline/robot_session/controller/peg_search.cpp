@@ -5,7 +5,12 @@
 //   peg_search <robot-ip> tilt-slide <log.csv> --approach <m> [--from-hole <m> --hole-offset <m> --hole-offset-along <m>
 //              | --start-above-hole | --hole-xy <x> <y> [--located-xy <x> <y>]] [--board-plane <x> <y> <z> <gx> <gy>]
 //              [--plunge <board z>] [--board-z <vision board z>] [--lift-at-end] [--result <file.json>] [--yes]
-//              [options]   (pipeline insert)
+//              [--step-lift <m> [--step-lift-inc <m>] [--step-advance <m>] [--step-max <n>] [--step-max-dip <m>] ...]
+//              [--lead-end-along <m>] [--step-end-after <m>]
+//              [--find-only [--find-depth <m>] [--find-hold <s>] [--find-max-depth <m>] [--find-land-tol <m>]
+//               [--find-stall-lead <m>]]
+//              [options]   (pipeline insert; the step-over and the lead-position line end: tilt_slide.h, 2026-12-10
+//              demo DC jack)
 //   peg_search <robot-ip> level <log.csv>   rotate the peg about its tip until it points straight down
 //   peg_search <robot-ip> lift <log.csv> [--lift-m 0.15] [--yes]   the tip straight up (down if negative; internal
 //              joint controller)
@@ -108,6 +113,19 @@ using Vector6d = Eigen::Matrix<double, 6, 1>;
 using Vector7d = Eigen::Matrix<double, 7, 1>;
 
 struct Options {
+  // tilt-slide force guard and live display (2026-12-16, demo DC jack: the plug was pushed with ~10 N sideways and
+  // ~7.6 N down for 7 s on a loose grasp). The external force estimate (O_F_ext_hat_K, the robot's own push), less its
+  // value in the air (the tare and each line's tilt, before the descent), filtered over 20 ms; above a limit for 30 ms
+  // the run stops (an error: pipeline insert then lifts the peg). Limits per phase: the search (descent, press,
+  // slide, funnel, step-over, plunge, retry), the upright and hold, in the air (move, tilt, lift); N, 0: none.
+  // Lateral: along the slide, across it, and their resultant, each against the lateral limit; vertical: the push down.
+  double force_search_xy = 0.0, force_search_z = 0.0, force_hold_xy = 0.0, force_hold_z = 0.0, force_air = 0.0;
+  double force_display = 0.0;  // s between the live force lines (0: none)
+  // tilt-slide (2026-12-16, the DC jack): the upright given up at the tilt reached once the push sideways passes this
+  // (N, 0: off; the hold's sideways force limit then off, its down limit stays), and the hold's (press down) impedance
+  // ramped to --hold-stiffness over 0.3 s (zeros: --stiffness throughout).
+  double upright_max_lateral = 0.0;
+  Vector6d hold_stiffness = Vector6d::Zero();
   std::string law = "stiffness";
   std::string tcp = "tip";
   double press = 6.0;
@@ -127,6 +145,9 @@ struct Options {
   double peg_tip_z = 0.1424;
   double peg_axis_y = -0.01649;  // hand -y, as franka_ws grasps (confirmed 2026-11-21; +0.01649 until then)
   double peg_axis_x = 0.0;  // the rectangle and L pegs sit off the hand's y axis (pipeline grasps.yaml)
+  // --peg-lean-deg X Y (2026-12-18, the DC plug): the held peg's axis leans this much from the hand's z toward the hand's
+  // +x and +y (ros_nodes/face_plane.py). The tip frame's z is then the peg's axis: "upright" turns the peg, not the hand.
+  double peg_lean_x_deg = 0.0, peg_lean_y_deg = 0.0;
   std::string result_path;  // tilt-slide: --result FILE, the run's outcome and belief as JSON (written on failure too)
   double lift_m = 0.15;  // lift mode: straight up this far
   // peck mode (pipeline insert, holes with >= 2 mm clearance): position-controlled pecks on a hexagonal grid about
@@ -150,6 +171,9 @@ struct Options {
   // --posture-max-error (1.5 mm) before its check began. Free descents: at most 0.36 mm within their first 3 mm.
   double peck_early_held = 0.001;
   int peck_max_points = 60;
+  // m: a --peck-touch contact at most this far above --board-z is the board; higher is the force estimate in the air
+  // (on down). 2026-12-18, the DC jack's housing: it may read 3-5 mm above vision's height (the plug's real length).
+  double peck_accept_above = 0.002;
   // --peck-touch X Y (repeatable): after pecks that did not insert, touch the board at these points (base frame),
   // fit a local board plane when >= 3 points are given, then return over the first point and classify its contact.
   std::vector<Eigen::Vector2d> peck_touch_xy;
@@ -457,6 +481,54 @@ Options parseOptions(int argc, char** argv) {
       o.tilt.located_radius = std::stod(next());
     } else if (arg == "--start-in-hole") {  // tilt-slide: the lead starts inside the near rim (needs --board-plane)
       o.tilt.start_in_hole = true;
+    } else if (arg == "--step-lift") {  // tilt-slide step-over (tilt_slide.h, 2026-12-10 demo DC jack): 0 off
+      o.tilt.step_lift = std::stod(next());
+    } else if (arg == "--step-lift-inc") {
+      o.tilt.step_lift_inc = std::stod(next());
+    } else if (arg == "--step-lift-lead") {
+      o.tilt.step_lift_lead = std::stod(next());
+    } else if (arg == "--step-advance") {
+      o.tilt.step_advance = std::stod(next());
+    } else if (arg == "--step-block") {
+      o.tilt.step_block = std::stod(next());
+    } else if (arg == "--step-pause") {
+      o.tilt.step_pause = std::stod(next());
+    } else if (arg == "--step-timeout") {
+      o.tilt.step_timeout = std::stod(next());
+    } else if (arg == "--step-grace") {
+      o.tilt.step_grace = std::stod(next());
+    } else if (arg == "--force-limit-search") {  // tilt-slide: <lateral N> <vertical N> in the search (0: none)
+      o.force_search_xy = std::stod(next());
+      o.force_search_z = std::stod(next());
+    } else if (arg == "--force-limit-hold") {  // tilt-slide: <lateral N> <vertical N> in the upright and hold
+      o.force_hold_xy = std::stod(next());
+      o.force_hold_z = std::stod(next());
+    } else if (arg == "--force-limit-air") {  // tilt-slide: <N> any component in the air (move, tilt, lift)
+      o.force_air = std::stod(next());
+    } else if (arg == "--seated-depth") {  // tilt-slide: a hold stall this deep is inserted (tilt_slide.h)
+      o.tilt.seated_depth = std::stod(next());
+    } else if (arg == "--upright-max-lateral") {
+      o.upright_max_lateral = std::stod(next());
+    } else if (arg == "--hold-stiffness") {
+      o.hold_stiffness = readVector6(argv, i, argc, arg);
+    } else if (arg == "--force-display") {  // tilt-slide: <s> between the live force lines
+      o.force_display = std::stod(next());
+    } else if (arg == "--tilt-back") {  // tilt-slide (2026-12-16, demo DC jack): the top toward -d, the +d edge raised
+      o.tilt.tilt_back = true;
+    } else if (arg == "--slide-max-lead") {  // tilt-slide: the slide target at most this ahead of the tip (0: no cap)
+      o.tilt.slide_max_lead = std::stod(next());
+    } else if (arg == "--slide-pin-time") {  // tilt-slide: s at that cap = a stall
+      o.tilt.slide_pin_time = std::stod(next());
+    } else if (arg == "--step-max-dip") {  // tilt-slide: a stall with the lead less than this dipped is a step too
+      o.tilt.step_max_dip = std::stod(next());
+    } else if (arg == "--step-max-height") {
+      o.tilt.step_max_height = std::stod(next());
+    } else if (arg == "--step-max") {
+      o.tilt.step_max = std::stoi(next());
+    } else if (arg == "--lead-end-along") {  // tilt-slide: the slide ends once the lead is this far past the hole centre
+      o.tilt.lead_end_along = std::stod(next());
+    } else if (arg == "--step-end-after") {  // ... or this far past its stall at a step the step-over climbed
+      o.tilt.step_end_after = std::stod(next());
     } else if (arg == "--start-above-hole") {
       o.tilt.start_above_hole = true;
     } else if (arg == "--hole-xy") {
@@ -503,6 +575,8 @@ Options parseOptions(int argc, char** argv) {
       o.peck_free_travel = std::stod(next());
     } else if (arg == "--peck-in-depth") {
       o.peck_in_depth = std::stod(next());
+    } else if (arg == "--peck-accept-above") {
+      o.peck_accept_above = std::stod(next());
     } else if (arg == "--peck-max-points") {
       o.peck_max_points = std::stoi(next());
     } else if (arg == "--no-board-follow") {  // tilt-slide: no z target follow-down onto the board (tilt_slide.h)
@@ -648,6 +722,24 @@ Options parseOptions(int argc, char** argv) {
       o.result_path = next();
     } else if (arg == "--yes") {
       o.yes = true;
+    } else if (arg == "--find-only") {  // tilt-slide: find the hole with the flat peg and stay there (tilt_slide.h)
+      o.tilt.find_only = true;
+    } else if (arg == "--find-depth") {
+      o.tilt.find_depth = std::stod(next());
+    } else if (arg == "--find-hold") {
+      o.tilt.find_hold = std::stod(next());
+    } else if (arg == "--find-max-depth") {
+      o.tilt.find_max_depth = std::stod(next());
+    } else if (arg == "--find-stall-lead") {
+      o.tilt.find_stall_lead = std::stod(next());
+    } else if (arg == "--find-land-tol") {
+      o.tilt.find_land_tol = std::stod(next());
+    } else if (arg == "--peg-lean-deg") {
+      o.peg_lean_x_deg = std::stod(next());
+      o.peg_lean_y_deg = std::stod(next());
+      if (!(std::abs(o.peg_lean_x_deg) <= 6.0 && std::abs(o.peg_lean_y_deg) <= 6.0)) {
+        fail("--peg-lean-deg: at most 6 deg each way");
+      }
     } else if (arg == "--peg-axis-x") {
       o.peg_axis_x = std::stod(next());
     } else if (arg == "--hole-offset-along") {
@@ -688,6 +780,10 @@ Options parseOptions(int argc, char** argv) {
       o.tilt.plane_above = std::stod(next());
     } else if (arg == "--max-move-force") {
       o.tilt.max_move_force = std::stod(next());
+    } else if (arg == "--dip-drop") {  // tilt-slide: the relative hole test (tilt_slide.h), 0: the plane's
+      o.tilt.dip_drop = std::stod(next());
+    } else if (arg == "--dip-window") {
+      o.tilt.dip_window = std::stod(next());
     } else if (arg == "--dip-depth") {
       o.tilt.dip_depth = std::stod(next());
     } else if (arg == "--hold-stall") {
@@ -900,6 +996,10 @@ Eigen::Affine3d flangeToTip(const Options& o) {
   hand.linear() = Eigen::AngleAxisd(-M_PI / 4.0, Eigen::Vector3d::UnitZ()).toRotationMatrix();
   Eigen::Affine3d tip = Eigen::Affine3d::Identity();
   tip.translation() = Eigen::Vector3d(o.peg_axis_x, o.peg_axis_y, o.peg_tip_z);
+  if (o.peg_lean_x_deg != 0.0 || o.peg_lean_y_deg != 0.0) {
+    const Eigen::Vector3d axis(std::tan(o.peg_lean_x_deg * M_PI / 180.0), std::tan(o.peg_lean_y_deg * M_PI / 180.0), 1.0);
+    tip.linear() = Eigen::Quaterniond::FromTwoVectors(Eigen::Vector3d::UnitZ(), axis).toRotationMatrix();
+  }
   return hand * tip;
 }
 
@@ -1035,9 +1135,23 @@ void writeResult(const std::string& path, const tilt_slide::TiltSlide* tilt, con
     } else {
       file << ",\n  \"plane\": null,\n  \"end_above_board\": null";
     }
+    file << ",\n  \"found\": " << (tilt->found() ? "true" : "false")
+         << ",\n  \"found_tip\": " << (tilt->found() ? jsonVector(tilt->foundTip()) : "null")
+         << ",\n  \"found_drop_m\": " << jsonNumber(tilt->foundDrop())
+         << ",\n  \"deepest_m\": " << jsonNumber(tilt->deepest()) << ",\n  \"landings_m\": [";
+    for (size_t i = 0; i < tilt->landings().size(); ++i) {
+      file << (i ? ", " : "") << jsonNumber(tilt->landings()[i]);
+    }
+    file << "]";
     file << ",\n  \"wiggles\": " << tilt->wiggles() << ",\n  \"sweeps\": " << tilt->sweeps()
          << ",\n  \"locates\": " << tilt->locates() << ",\n  \"bias_n\": " << tilt->bias()
-         << ",\n  \"air_push_peak_n\": " << tilt->airPushPeak();
+         << ",\n  \"air_push_peak_n\": " << tilt->airPushPeak() << ",\n  \"step_overs\": " << tilt->steps() << ",\n  \"pin_stalls\": " << tilt->pinStalls() << ",\n  \"upright_freezes\": " << tilt->uprightFreezes()
+         << ",\n  \"step_height_m\": ";
+    if (std::isfinite(tilt->stepHeight())) {  // the last step-over's anchored height above the plane
+      file << tilt->stepHeight();
+    } else {
+      file << "null";
+    }
   }
   file << g_result_extra << "\n}\n";
   std::cout << "wrote " << path << std::endl;
@@ -1202,6 +1316,64 @@ int main(int argc, char** argv) {
           std::cout << " " << v * 1e3;
         }
         std::cout << " mm, in that order" << std::endl;
+      }
+      std::cout << "tilt-slide: tilt " << (o.tilt.tilt_back ? "BACK: the top toward -d, the face's leading (+d) edge raised, "
+                                                                  "the trailing edge the lead (lowest)"
+                                                                : "forward: the top toward +d, the face's leading edge the lead (lowest)")
+                << "; slide target lead "
+                << (o.tilt.slide_max_lead > 0.0 ? "at most " + std::to_string(o.tilt.slide_max_lead * 1e3) + " mm (~" +
+                                                      std::to_string(o.tilt.slide_max_lead * o.tilt.lateral_stiffness) +
+                                                      " N), held there " + std::to_string(o.tilt.slide_pin_time) +
+                                                      " s = a stall"
+                                                : std::string("unbounded"))
+                << std::endl;
+      if (o.force_search_xy > 0.0 || o.force_search_z > 0.0 || o.force_hold_xy > 0.0 || o.force_hold_z > 0.0 ||
+          o.force_air > 0.0) {
+        std::cout << "force guard (the push less its value in the air, 20 ms filter, 30 ms over = stop): search "
+                  << o.force_search_xy << " N sideways / " << o.force_search_z << " N down, upright and hold "
+                  << o.force_hold_xy << " / " << o.force_hold_z << " N, in the air " << o.force_air
+                  << " N (0: none); live every " << o.force_display << " s" << std::endl;
+      }
+      if (o.upright_max_lateral > 0.0) {
+        std::cout << "tilt-slide: the upright stops at the tilt reached once the push sideways passes "
+                  << o.upright_max_lateral << " N, then the press down (no stop; sideways unlimited in the hold)"
+                  << std::endl;
+      }
+      if (o.hold_stiffness.minCoeff() > 0.0) {
+        std::cout << "tilt-slide: the hold's stiffness " << o.hold_stiffness.transpose() << " (ramped over 0.3 s)"
+                  << std::endl;
+      }
+      if (o.tilt.find_only) {
+        std::cout << "tilt-slide: FIND ONLY: the face flat on the given plane; found = " << o.tilt.find_depth * 1e3
+                  << " mm below it for " << o.tilt.find_hold << " s (at most " << o.tilt.find_max_depth * 1e3
+                  << " mm), then it stays there: no straightening, no pressing in; a landing more than "
+                  << o.tilt.find_land_tol * 1e3 << " mm off the plane ends the run" << std::endl;
+      } else if (o.tilt.dip_drop > 0.0) {
+        std::cout << "tilt-slide: hole = the lead dropping " << o.tilt.dip_drop * 1e3 << " mm within "
+                  << o.tilt.dip_window << " s (relative; not the touch plane)" << std::endl;
+      } else {
+        std::cout << "tilt-slide: hole = the lead " << o.tilt.dip_depth * 1e3 << " mm below the touch plane" << std::endl;
+      }
+      if (o.tilt.step_lift > 0.0) {
+        std::cout << "tilt-slide: step-over on a stall "
+                  << (o.tilt.step_max_dip > o.tilt.trust_depth
+                          ? "with the lead less than " + std::to_string(o.tilt.step_max_dip * 1e3) + " mm dipped"
+                          : std::string("without a dip"))
+                  << ": pause " << o.tilt.step_pause << " s, lift "
+                  << o.tilt.step_lift * 1e3 << " mm (+" << o.tilt.step_lift_inc * 1e3 << " mm per repeat, at most "
+                  << o.tilt.step_max << " per line), advance " << o.tilt.step_advance * 1e3
+                  << " mm, descent onto the step, reference re-anchored there (at most "
+                  << o.tilt.step_max_height * 1e3 << " mm above the plane), stalls ignored for "
+                  << o.tilt.step_grace * 1e3 << " mm after it" << std::endl;
+      }
+      if (!std::isnan(o.tilt.lead_end_along) || !std::isnan(o.tilt.step_end_after)) {
+        std::cout << "tilt-slide: the slide ends once the lead is "
+                  << (std::isnan(o.tilt.lead_end_along) ? std::string("-")
+                                                        : std::to_string(o.tilt.lead_end_along * 1e3))
+                  << " mm past the hole centre or "
+                  << (std::isnan(o.tilt.step_end_after) ? std::string("-")
+                                                        : std::to_string(o.tilt.step_end_after * 1e3))
+                  << " mm past its stall at a climbed step" << std::endl;
       }
     } else if (level_mode) {
       std::cout << "level: rotate about the tip at " << o.level_rate_deg << " deg/s until the peg axis is vertical"
@@ -2563,7 +2735,7 @@ int main(int argc, char** argv) {
               fail("peck: no board at touch point " + std::to_string(k + 1) + " within 6 mm below the vision board");
             }
             const double d_air = board_vision - t.tip.z();
-            if (d_air < -0.002 && air < 3) {
+            if (d_air < -o.peck_accept_above && air < 3) {
               std::cout << "peck touch " << k + 1 << ": contact " << -d_air * 1e3
                         << " mm above the vision board (air false contact), on down" << std::endl;
               free_travel = std::min(0.0015, -d_air - 0.0005);
@@ -2785,6 +2957,22 @@ int main(int argc, char** argv) {
     const double psi_start = psiOf(start_q);
     double last_psi = psi_start;
 
+    // The force guard and live display (Options force_*): written by the 1 kHz callback, read by the printer thread.
+    struct ForceView {
+      std::atomic<double> t{0.0}, along{0.0}, across{0.0}, lateral{0.0}, down{0.0}, lim_xy{0.0}, lim_z{0.0};
+      std::atomic<int> phase{0}, line{0};
+      std::atomic<double> peak_along{0.0}, peak_across{0.0}, peak_lateral{0.0}, peak_down{0.0};
+      // The live plot (<csv>.live.csv, 50 Hz; pipeline/tools/live_plot.py): heights in m.
+      std::atomic<double> tip_z{0.0}, goal_z{0.0}, board_z{0.0}, lead_z{0.0}, hole_dip{0.0};
+    };
+    ForceView force_view;
+    Eigen::Vector3d f_bias = Eigen::Vector3d::Zero(), f_filt = Eigen::Vector3d::Zero();
+    bool f_bias_set = false;
+    double over_time = 0.0;
+    double hold_k_blend = 0.0;  // 0: --stiffness, 1: --hold-stiffness (the hold)
+    const bool force_guard = tilt_mode && (o.force_search_xy > 0.0 || o.force_search_z > 0.0 || o.force_hold_xy > 0.0 ||
+                                           o.force_hold_z > 0.0 || o.force_air > 0.0 || o.force_display > 0.0);
+
     auto segmentStart = [&](size_t from) -> size_t {
       const int segment = trajectory[from].segment;
       size_t i = from;
@@ -2849,6 +3037,67 @@ int main(int argc, char** argv) {
         tilt_phase = command.phase;
         tilt_line = command.line;
         tilt_finished = command.finished;
+        if (force_guard) {
+          const Eigen::Vector3d f = ownWrench(state).head<3>();
+          const bool still_air = tilt_phase == tilt_slide::kTare || tilt_phase == tilt_slide::kTilt;
+          if (!f_bias_set) {
+            f_bias = f;
+            f_bias_set = true;
+          } else if (still_air) {
+            f_bias += (f - f_bias) * std::min(1.0, dt / 0.3);
+          }
+          f_filt += ((f - f_bias) - f_filt) * std::min(1.0, dt / 0.02);
+          const Eigen::Vector3d d = tilt->slideDir();
+          const Eigen::Vector3d a = Eigen::Vector3d::UnitZ().cross(d);
+          const double along = f_filt.dot(d), across = f_filt.dot(a), lateral = f_filt.head<2>().norm();
+          const double down = -f_filt.z();
+          // The release (the press ramping down) and a retry count as the hold (2026-12-16: the release's 8.3 N down
+          // tripped the search's 8 N after an insert).
+          const bool hold_phase = tilt_phase == tilt_slide::kUpright || tilt_phase == tilt_slide::kHold ||
+                                  tilt_phase == tilt_slide::kRelease || tilt_phase == tilt_slide::kRetry;
+          const bool air_phase = tilt_phase == tilt_slide::kMove || tilt_phase == tilt_slide::kTilt || tilt_phase == tilt_slide::kLift ||
+                                 tilt_phase == tilt_slide::kTare || tilt_phase == tilt_slide::kDone;
+          const double lim_xy = air_phase ? o.force_air : hold_phase ? o.force_hold_xy : o.force_search_xy;
+          const double lim_z = air_phase ? o.force_air : hold_phase ? o.force_hold_z : o.force_search_z;
+          // --upright-max-lateral: the upright's push sideways gives the upright up (the press down follows), no stop;
+          // sideways no limit in the hold then (soft sideways), the down limit stays.
+          const bool freeze_mode = o.upright_max_lateral > 0.0 && hold_phase;
+          if (freeze_mode && tilt_phase == tilt_slide::kUpright && lateral > o.upright_max_lateral) {
+            tilt->freezeUpright();
+          }
+          const bool over = (!freeze_mode && lim_xy > 0.0 &&
+                             (std::abs(along) > lim_xy || std::abs(across) > lim_xy || lateral > lim_xy)) ||
+                            (lim_z > 0.0 && std::abs(down) > lim_z);
+          over_time = over ? over_time + dt : 0.0;
+          force_view.tip_z = p.z();
+          force_view.goal_z = p_d.z();
+          force_view.board_z = tilt->boardZ();
+          force_view.lead_z = tilt->leadZ();
+          force_view.hole_dip = tilt->holeDip();
+          force_view.t = time;
+          force_view.phase = tilt_phase;
+          force_view.line = tilt_line;
+          force_view.along = along;
+          force_view.across = across;
+          force_view.lateral = lateral;
+          force_view.down = down;
+          force_view.lim_xy = lim_xy;
+          force_view.lim_z = lim_z;
+          if (!air_phase) {
+            force_view.peak_along = std::max(force_view.peak_along.load(), std::abs(along));
+            force_view.peak_across = std::max(force_view.peak_across.load(), std::abs(across));
+            force_view.peak_lateral = std::max(force_view.peak_lateral.load(), lateral);
+            force_view.peak_down = std::max(force_view.peak_down.load(), std::abs(down));
+          }
+          if (over_time >= 0.03) {
+            char text[300];
+            std::snprintf(text, sizeof text,
+                          "force limit (phase %d, line %d): along %.1f, across %.1f, lateral %.1f N (limit %.1f); "
+                          "down %.1f N (limit %.1f), over it for 30 ms: stopped",
+                          tilt_phase, tilt_line, along, across, lateral, lim_xy, down, lim_z);
+            fail(text);
+          }
+        }
       } else if (phase == kFollow) {
         traj_time += dt;
         while (index + 1 < trajectory.size() && trajectory[index + 1].t <= traj_time) {
@@ -3011,9 +3260,16 @@ int main(int argc, char** argv) {
       } else {
         Vector6d scaled = error;
         scaled.tail<3>() *= 2.0;
+        // --hold-stiffness: the tilt search's hold (the press down) ramps to it over 0.3 s, back on leaving.
+        Vector6d k = o.stiffness;
+        if (tilt_mode && o.hold_stiffness.minCoeff() > 0.0) {
+          const bool in_hold = tilt_phase == tilt_slide::kHold || tilt_phase == tilt_slide::kRetry;
+          hold_k_blend = std::clamp(hold_k_blend + (in_hold ? dt : -dt) / 0.3, 0.0, 1.0);
+          k = o.stiffness + hold_k_blend * (o.hold_stiffness - o.stiffness);
+        }
         const Vector6d damping =
-            2.0 * o.damping_ratio * (o.stiffness.cwiseProduct(task_inertia.diagonal())).array().sqrt();
-        wrench = -o.stiffness.cwiseProduct(scaled) - damping.cwiseProduct(twist - twist_d);
+            2.0 * o.damping_ratio * (k.cwiseProduct(task_inertia.diagonal())).array().sqrt();
+        wrench = -k.cwiseProduct(scaled) - damping.cwiseProduct(twist - twist_d);
       }
       wrench(2) -= force;
 
@@ -3066,7 +3322,121 @@ int main(int argc, char** argv) {
     }
     stage = "run";
     result_start = result_end = start_p;
-    robot.control(callback, true, o.cutoff_hz);
+    std::atomic<bool> printing{force_guard && o.force_display > 0.0};
+    std::thread printer;
+    if (printing) {
+      printer = std::thread([&]() {
+        auto name = [](int phase) -> const char* {
+          switch (phase) {
+            case tilt_slide::kTare: return "tare (in the air)";
+            case tilt_slide::kMove: return "move (in the air)";
+            case tilt_slide::kTilt: return "tilt (in the air)";
+            case tilt_slide::kDescend: return "descend to the panel";
+            case tilt_slide::kPress: return "press on";
+            case tilt_slide::kSettle: return "settle";
+            case tilt_slide::kPreload: return "preload";
+            case tilt_slide::kSlide: return "slide (search)";
+            case tilt_slide::kFunnel: return "over the hole";
+            case tilt_slide::kStep: return "step over (lift)";
+            case tilt_slide::kUpright: return "straighten";
+            case tilt_slide::kHold: return "press in";
+            case tilt_slide::kRelease: return "release";
+            case tilt_slide::kLift: return "lift";
+            case tilt_slide::kSpiral: return "spiral";
+            case tilt_slide::kRetry: return "retry";
+            case tilt_slide::kPlunge: return "plunge";
+            case tilt_slide::kDone: return "done";
+            default: return "?";
+          }
+        };
+        auto lim = [](double v) {
+          char b[16];
+          if (v > 0.0) std::snprintf(b, sizeof b, "%4.1f", v); else std::snprintf(b, sizeof b, "  - ");
+          return std::string(b);
+        };
+        while (printing) {
+          const double xy = force_view.lim_xy, z = force_view.lim_z;
+          std::printf("--- %6.1f s  %s, line %d ---\n"
+                      "lateral:\n"
+                      "  along slide   %+5.1f / %s N\n"
+                      "  across        %+5.1f / %s N\n"
+                      "  resultant     %5.1f / %s N\n"
+                      "vertical:\n"
+                      "  down          %+5.1f / %s N\n",
+                      force_view.t.load(), name(force_view.phase), force_view.line.load() + 1, force_view.along.load(),
+                      lim(xy).c_str(), force_view.across.load(), lim(xy).c_str(), force_view.lateral.load(),
+                      lim(xy).c_str(), force_view.down.load(), lim(z).c_str());
+          std::fflush(stdout);
+          for (double waited = 0.0; printing && waited < o.force_display; waited += 0.05) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+        }
+      });
+    }
+    // The live plot's file next to the run's CSV: t, phase, line, tip/target/board/lead z (mm), the hole test's depth
+    // (mm), forces along/across/down (N), written at 50 Hz by its own thread (not the 1 kHz callback).
+    std::thread live_writer;
+    if (force_guard) {
+      std::string live_path = log_path;
+      const size_t dot = live_path.rfind(".csv");
+      live_path = (dot == std::string::npos ? live_path : live_path.substr(0, dot)) + ".live.csv";
+      live_writer = std::thread([&, live_path]() {
+        std::FILE* f = std::fopen(live_path.c_str(), "w");
+        if (f == nullptr) return;
+        std::fprintf(f, "t,phase,line,tip_z_mm,goal_z_mm,board_z_mm,lead_z_mm,hole_dip_mm,along_n,across_n,down_n\n");
+        std::fflush(f);
+        double last_t = -1.0;
+        while (printing) {
+          const double t = force_view.t.load();
+          if (t != last_t) {
+            last_t = t;
+            std::fprintf(f, "%.3f,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n", t, force_view.phase.load(),
+                         force_view.line.load(), force_view.tip_z.load() * 1e3, force_view.goal_z.load() * 1e3,
+                         force_view.board_z.load() * 1e3, force_view.lead_z.load() * 1e3,
+                         force_view.hole_dip.load() * 1e3, force_view.along.load(), force_view.across.load(),
+                         force_view.down.load());
+            std::fflush(f);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::fclose(f);
+      });
+    }
+    struct LiveStop {
+      std::atomic<bool>& flag;
+      std::thread& th;
+      ~LiveStop() {
+        flag = false;
+        if (th.joinable()) th.join();
+      }
+    } live_stop{printing, live_writer};
+    struct PrinterStop {
+      std::atomic<bool>& flag;
+      std::thread& th;
+      ~PrinterStop() {
+        flag = false;
+        if (th.joinable()) th.join();
+      }
+    } printer_stop{printing, printer};
+    try {
+      robot.control(callback, true, o.cutoff_hz);
+    } catch (...) {
+      if (force_guard) {
+        std::printf("max forces (on the panel): along %.1f, across %.1f, resultant %.1f, down %.1f N\n",
+                    force_view.peak_along.load(), force_view.peak_across.load(), force_view.peak_lateral.load(),
+                    force_view.peak_down.load());
+        std::fflush(stdout);
+      }
+      throw;
+    }
+    if (force_guard) {
+      printing = false;
+      if (printer.joinable()) printer.join();
+      std::printf("max forces (on the panel): along %.1f, across %.1f, resultant %.1f, down %.1f N\n",
+                  force_view.peak_along.load(), force_view.peak_across.load(), force_view.peak_lateral.load(),
+                  force_view.peak_down.load());
+      std::fflush(stdout);
+    }
     stage = "done";
     if (tilt_mode && o.tilt.probe_only) {
       // Back to the start joint angles with the internal controller: up 10 mm, across, down. The torque
@@ -3111,6 +3481,11 @@ int main(int argc, char** argv) {
       for (int outcome : tilt->outcomes()) {
         std::cout << " " << tilt_slide::outcomeName(outcome);
       }
+      if (tilt->found()) {
+        const Eigen::Vector3d at = tilt->foundTip();
+        std::cout << std::endl << "FOUND at (" << at.x() * 1e3 << ", " << at.y() * 1e3 << ", " << at.z() * 1e3 << ") mm, "
+                  << tilt->foundDrop() * 1e3 << " mm below the housing; the robot stays there";
+      }
       if (tilt->probed()) {
         const Eigen::Vector2d g = tilt->probeSlope();
         std::cout << std::endl << "probe: board slope " << g.x() * 1e3 << " " << g.y() * 1e3 << " um/mm (dz/dx, dz/dy), "
@@ -3128,7 +3503,7 @@ int main(int argc, char** argv) {
                 << " deg, yaw target " << tilt->yawTarget() * 180.0 / M_PI << " deg, wiggles " << tilt->wiggles()
                 << ", located searches " << tilt->locates() << " (missed: " << tilt->unlocates() << ")"
                 << ", yaw sweeps " << tilt->sweeps() << ", retries (last hold) " << tilt->retries() << ", bias press "
-                << tilt->bias() << " N" << std::endl;
+                << tilt->bias() << " N, step-overs " << tilt->steps() << std::endl;
     } else {
       std::cout << "captures " << captures << ", inserted " << inserts << std::endl;
       if (captures > 0) {

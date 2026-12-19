@@ -14,7 +14,9 @@
 // hole goes on along +x (no far wall: the lead slides on dipped). caught: the tip does not move sideways in the
 // move between lines (a peg caught on the board). tilted_hole: the hole's axis is the tilted board's normal (an
 // upright peg goes in only along it). pit: the board top is pit_depth lower within pit_radius of pit (a hole or an
-// edge under a probe point).
+// edge under a probe point). step_height (2026-12-10, the DC-jack demo): the board top is step_height higher for
+// step_x <= lead x <= step_end (all y; the hole inside it: the jack's housing on the switch's back panel), and a lead
+// below that top does not pass step_x going +x (the housing's side stops it).
 
 #include <algorithm>
 #include <cstdio>
@@ -68,6 +70,12 @@ struct Plant {
   Eigen::Vector2d pit{0.0, 0.0};
   double pit_radius = 0.0;
   double pit_depth = 0.0;
+  double step_x = 0.0, step_end = 0.0, step_height = 0.0;
+  int step_blocks = 0;  // steps the housing's side held the lead back
+  // The robot's 2026-12-16 DC-jack search: within creep_len before the housing's side the pressed tip went on at only
+  // `creep` of the target's speed (no stall) while the push grew. max_lead: the target's largest lead along x.
+  double creep = 0.0, creep_len = 0.004;
+  double last_target_x = std::nan(""), max_lead = 0.0;
 
   Eigen::Vector3d p{0.0, 0.0, 0.002};
   double phi = 0.0;
@@ -127,6 +135,24 @@ struct Plant {
       }
     } else if (!(caught && c.phase == tilt_slide::kMove)) {
       xy += (target - xy) * dt / 0.05;
+    }
+    if (creep > 0.0 && pressing && !inserted && std::isfinite(last_target_x)) {
+      const double lead_x = p.x() + peg_radius * std::cos(phi);
+      if (lead_x >= step_x - creep_len && lead_x < step_x) {
+        xy.x() = std::min(xy.x(), p.x() + creep * std::max(0.0, target.x() - last_target_x));
+      }
+    }
+    last_target_x = target.x();
+    if (pressing) {
+      max_lead = std::max(max_lead, target.x() - xy.x());
+    }
+    if (step_height > 0.0 && !inserted) {  // the housing's side: a lead below its top stays before step_x
+      const double reach = peg_radius * std::cos(phi);
+      const double lead_z = p.z() - peg_radius * std::sin(phi);
+      if (lead_z < step_height - 1e-9 && p.x() + reach < step_x && xy.x() + reach >= step_x) {
+        xy.x() = step_x - reach - 1e-6;  // just before it (at step_x the lead would be on the top)
+        ++step_blocks;
+      }
     }
 
     // Lead point (+x edge of the tip face) and the far wall.
@@ -190,7 +216,9 @@ struct Plant {
   double support() const { return (dipped ? -dip : 0.0) + dip_support(); }
   double dip_support() const {
     const Eigen::Vector2d lead(p.x() + peg_radius * std::cos(phi), p.y());
-    return peg_radius * std::sin(phi) + slope * lead.x() - ((lead - pit).norm() < pit_radius ? pit_depth : 0.0);
+    const bool raised = step_height > 0.0 && lead.x() >= step_x && lead.x() <= step_end;
+    return peg_radius * std::sin(phi) + slope * lead.x() - ((lead - pit).norm() < pit_radius ? pit_depth : 0.0) +
+           (raised ? step_height : 0.0);
   }
 };
 
@@ -261,6 +289,59 @@ int probeOnly(const char* name, Plant plant, tilt_slide::Config config, const Ei
   const bool ok = ts.probed() && ts.outcomes().empty() && back < config.lift_tolerance && (g - slope).norm() < 2e-3;
   std::printf("%s: %.1f s, slope %.4f %.4f (plant %.4f %.4f), %zu lines, tip %.2f mm from the start height -> %s\n",
               name, steps * dt, g.x(), g.y(), slope.x(), slope.y(), ts.outcomes().size(), back * 1e3, ok ? "ok" : "FAIL");
+  return ok ? 0 : 1;
+}
+
+// Step-over (2026-12-10, the DC-jack demo): the run's last outcome, its step-overs within [min_steps, max_steps], the
+// plant's lead never past the housing's far edge with no_far_drop, and the board reference back at the line's plane
+// (within 0.1 mm of the plant's panel, z = 0) after it.
+int stepRun(const char* name, Plant plant, const tilt_slide::Config& config, int expect_outcome, int min_steps,
+            int max_steps, bool no_far_drop = false) {
+  const Eigen::Matrix3d start = Eigen::Vector3d(1.0, -1.0, -1.0).asDiagonal();
+  const double dt = 0.001;
+  tilt_slide::Command c{};
+  int steps = 0, step_overs = 0;
+  std::string error;
+  std::vector<int> outcomes;
+  double step_height = std::nan(""), plane_after = std::nan(""), max_lead_x = -1.0;
+  bool sliding = false;  // from the first slide on (the probe's touches before it are elsewhere on the panel)
+  try {
+    tilt_slide::TiltSlide ts(config, plant.p, plant.rotation(start));
+    Eigen::Vector3d previous = plant.p;
+    while (!c.finished) {
+      tilt_slide::Vector6d twist = tilt_slide::Vector6d::Zero();
+      twist.head<3>() = (plant.p - previous) / dt;
+      previous = plant.p;
+      c = ts.step(dt, plant.p, plant.rotation(start), twist, plant.f_ext_z(c));
+      plant.step(dt, c, start);
+      sliding = sliding || c.phase == tilt_slide::kSlide;
+      if (sliding && plant.p.z() < plant.step_height + 0.002) {  // on (or near) the board, not lifted between lines
+        max_lead_x = std::max(max_lead_x, plant.p.x() + plant.peg_radius * std::cos(plant.phi));
+      }
+      if (++steps > 600000) {
+        error = "still running at phase " + std::to_string(c.phase);
+        break;
+      }
+    }
+    outcomes = ts.outcomes();
+    step_overs = ts.steps();
+    step_height = ts.stepHeight();
+    plane_after = ts.planeHeight(plant.hole);
+  } catch (const std::exception& e) {
+    error = e.what();
+  }
+  const bool far_ok = !no_far_drop || plant.step_height <= 0.0 || max_lead_x <= plant.step_end;
+  const bool ok = error.empty() && !outcomes.empty() && outcomes.back() == expect_outcome &&
+                  step_overs >= min_steps && step_overs <= max_steps && std::abs(plane_after) < 1e-4 && far_ok;
+  std::printf("%s: %.1f s, lines:", name, steps * dt);
+  for (int o : outcomes) {
+    std::printf(" %s", tilt_slide::outcomeName(o));
+  }
+  std::printf(", %d step-over(s), anchored %.2f mm, plane after %.3f mm, lead up to %.2f mm (housing %.2f-%.2f), "
+              "%d blocked steps%s%s -> %s\n",
+              step_overs, step_height * 1e3, plane_after * 1e3, max_lead_x * 1e3, plant.step_x * 1e3,
+              plant.step_end * 1e3, plant.step_blocks, error.empty() ? "" : ", threw: ", error.c_str(),
+              ok ? "ok" : "FAIL");
   return ok ? 0 : 1;
 }
 
@@ -875,6 +956,151 @@ int main() {
                 error.empty() ? (ts.outcomes().empty() ? "none" : tilt_slide::outcomeName(ts.outcomes().back()))
                               : error.c_str(), ok ? "ok" : "FAIL");
     failures += ok ? 0 : 1;
+  }
+  {  // Step-over (2026-12-10, the DC-jack demo): a 5.5 mm plug (lead radius 2.75 mm) into the 6.5 mm barrel of a jack
+     // whose housing (8.6 mm long along the slide, the barrel in its middle) stands above the panel the lead slides
+     // on; the pipeline's run: --hole-xy, the touches' --board-plane, --board-ref-travel 2 mm, tilt 4 deg, one line.
+    Plant dc;
+    dc.peg_radius = 0.00275;
+    dc.hole_radius = 0.00325;
+    dc.band = 0.0008;
+    dc.dip = 0.0003;
+    dc.hole = Eigen::Vector2d(0.00275 + 0.0096, 0.0);  // the lead starts 9.6 mm before it
+    dc.step_x = dc.hole.x() - 0.0043;
+    dc.step_end = dc.hole.x() + 0.0043;
+    tilt_slide::Config dcc;
+    dcc.yaw_stiffness = 30.0;
+    dcc.approach = 0.002;
+    dcc.force_sign = 1.0;
+    dcc.spiral = false;
+    dcc.tilt_deg = 4.0;
+    dcc.peg_radius = 0.00275;
+    dcc.lead_run_up = 0.0096;
+    dcc.slide_length = 0.016;
+    dcc.lines = 1;
+    dcc.line_spacing = 0.00064;
+    dcc.hole_error = 0.002;
+    dcc.located_radius = 0.0;
+    dcc.probe_points = 0;
+    dcc.has_board_plane = true;  // z = 0, level
+    dcc.board_ref_travel = 0.002;
+    dcc.has_hole_xy = true;
+    dcc.hole_xy = dc.hole;
+    tilt_slide::Config on = dcc;
+    on.step_lift = 0.001;
+    Plant flat = dc;
+    failures += stepRun("DC jack, no housing step, no step-over", flat, dcc, tilt_slide::kInserted, 0, 0);
+    failures += stepRun("DC jack, no housing step, step-over on", flat, on, tilt_slide::kInserted, 0, 0);
+    Plant h05 = dc;
+    h05.step_height = 0.0005;
+    failures += stepRun("DC jack, housing 0.5 mm, no step-over: shallow (as before)", h05, dcc, tilt_slide::kShallow,
+                        0, 0);
+    failures += stepRun("DC jack, housing 0.5 mm, step-over 1 mm", h05, on, tilt_slide::kInserted, 1, 1, true);
+    Plant h02 = dc;
+    h02.step_height = 0.0002;  // the CAD's
+    failures += stepRun("DC jack, housing 0.2 mm (CAD), step-over 1 mm", h02, on, tilt_slide::kInserted, 1, 1, true);
+    Plant h10 = dc;
+    h10.step_height = 0.001;
+    failures += stepRun("DC jack, housing 1.0 mm, step-over 1 mm", h10, on, tilt_slide::kInserted, 1, 2, true);
+    Plant h13 = dc;
+    h13.step_height = 0.0013;
+    failures += stepRun("DC jack, housing 1.3 mm, step-over 1 mm blocked, then 1.5 mm", h13, on, tilt_slide::kInserted,
+                        2, 2, true);
+    Plant h25 = dc;
+    h25.step_height = 0.0025;
+    failures += stepRun("DC jack, housing 2.5 mm: shallow after 2 step-overs", h25, on, tilt_slide::kShallow, 2, 2);
+    tilt_slide::Config probed = on;
+    probed.has_board_plane = false;
+    probed.probe_points = 4;  // 25 mm about the hole: on the panel, off the housing
+    failures += stepRun("DC jack, housing 0.5 mm, step-over, probed plane", h05, probed, tilt_slide::kInserted, 1, 1,
+                        true);
+    // A line beside the barrel (2 mm across) slides over the housing to its far edge and drops off it: a false dip.
+    Plant beside = h05;
+    beside.hole.y() = 0.002;
+    failures += stepRun("DC jack, line 2 mm beside the barrel, no lead end: off the far edge, false hold", beside, on,
+                        tilt_slide::kJammed, 1, 1);
+    tilt_slide::Config step_end = on;
+    step_end.step_end_after = 0.008;
+    failures += stepRun("DC jack, line 2 mm beside the barrel, --step-end-after 8 mm: missed", beside, step_end,
+                        tilt_slide::kMissed, 1, 1, true);
+    tilt_slide::Config lead_end = on;
+    lead_end.lead_end_along = 0.002;
+    failures += stepRun("DC jack, line 2 mm beside the barrel, --lead-end-along 2 mm: missed", beside, lead_end,
+                        tilt_slide::kMissed, 1, 1, true);
+    tilt_slide::Config both = step_end;
+    both.lead_end_along = 0.002;
+    for (double e : {-0.002, -0.001, 0.001, 0.002}) {  // the hole (and its housing) off vision's along the slide
+      Plant off = h05;
+      off.hole.x() += e;
+      off.step_x += e;
+      off.step_end += e;
+      const std::string name = "DC jack, housing 0.5 mm, the hole " + std::to_string(e * 1e3).substr(0, 5) +
+                               " mm along from vision, both line ends";
+      failures += stepRun(name.c_str(), off, both, tilt_slide::kInserted, 1, 1, true);
+    }
+    for (double e : {-0.0004, 0.0004}) {  // ... and across (within the plant's 0.8 mm band)
+      Plant off = h05;
+      off.hole.y() += e;
+      const std::string name = "DC jack, housing 0.5 mm, the hole " + std::to_string(e * 1e3).substr(0, 5) +
+                               " mm across from vision, both line ends";
+      failures += stepRun(name.c_str(), off, both, tilt_slide::kInserted, 1, 1, true);
+    }
+    tilt_slide::Config three = both;  // three lines 0.64 mm apart, the hole 1.1 mm across: the third line (-0.64)
+    three.lines = 3;
+    Plant across = h05;
+    across.hole.y() = -0.0011;
+    failures += stepRun("DC jack, housing 0.5 mm, hole 1.1 mm across, 3 lines", across, three, tilt_slide::kInserted, 3,
+                        3, true);
+    tilt_slide::Config bad = on;
+    bad.spiral = true;
+    failures += run("--step-lift with the spiral", dc, bad, 0, -1);
+    bad = on;
+    bad.has_board_plane = false;
+    bad.probe_points = 0;
+    failures += run("--step-lift without a board plane", dc, bad, 0, -1);
+    bad = on;
+    bad.step_lift = 0.0035;
+    failures += run("--step-lift 3.5 mm", dc, bad, 0, -1);
+    {  // the slide target's lead cap (2026-12-16): a tip creeping at 90 % before the housing, as on the robot
+      auto creepRun = [&](const char* name, tilt_slide::Config config, bool want_pin, double max_lead) {
+        Plant plant = dc;
+        plant.step_height = 0.0005;
+        plant.creep = 0.9;
+        const Eigen::Matrix3d start = Eigen::Vector3d(1.0, -1.0, -1.0).asDiagonal();
+        tilt_slide::Command c{};
+        int pins = 0, n = 0;
+        std::string error;
+        try {
+          tilt_slide::TiltSlide ts(config, plant.p, plant.rotation(start));
+          Eigen::Vector3d previous = plant.p;
+          while (!c.finished && ++n < 600000) {
+            tilt_slide::Vector6d twist = tilt_slide::Vector6d::Zero();
+            twist.head<3>() = (plant.p - previous) / 0.001;
+            previous = plant.p;
+            c = ts.step(0.001, plant.p, plant.rotation(start), twist, plant.f_ext_z(c));
+            plant.step(0.001, c, start);
+          }
+          pins = ts.pinStalls();
+        } catch (const std::exception& e) {
+          error = e.what();
+        }
+        const bool ok = error.empty() && (pins > 0) == want_pin && plant.max_lead <= max_lead;
+        std::printf("%s: %d cap stalls, target lead at most %.2f mm (%.1f N at 3000 N/m)%s%s -> %s\n", name, pins,
+                    plant.max_lead * 1e3, plant.max_lead * 3000.0, error.empty() ? "" : ", threw: ", error.c_str(),
+                    ok ? "ok" : "FAIL");
+        return ok ? 0 : 1;
+      };
+      tilt_slide::Config capped = on;
+      capped.slide_max_lead = 0.0016;
+      failures += creepRun("DC jack, creeping 90 % before the housing, no cap (the robot's 2026-12-16)", on, false, 1.0);
+      failures += creepRun("DC jack, creeping 90 % before the housing, lead cap 1.6 mm", capped, true, 0.00165);
+      tilt_slide::Config bad_cap = on;
+      bad_cap.slide_max_lead = 0.0005;  // below the preload
+      failures += run("--slide-max-lead below the preload", dc, bad_cap, 0, -1);
+    }
+    bad = dcc;
+    bad.lead_end_along = -0.001;
+    failures += run("--lead-end-along before the hole centre", dc, bad, 0, -1);
   }
   std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
   return failures ? 1 : 0;

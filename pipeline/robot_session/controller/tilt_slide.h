@@ -112,12 +112,37 @@
 //
 // Simulation (tilt_insertion.py, 0.03 mm clearance, 3000 N/m, 200 Nm/rad, 3 deg, joint friction
 // 0-1x): one line inserts a hole within about +-0.6 mm of it (+-0.5 mm with low contact force).
+//
+// Step-over (2026-12-10, the DC-jack demo; off unless step_lift > 0): the jack's plastic housing stands 0.2-1 mm above
+// the switch's back panel the lead slides on, so the lead runs into its side before the barrel. A slide stall with the
+// lead not dipped (shallow without it) is taken for such a step:
+//   step     pause (the target back onto the tip, the press ramped out over step_pause), lift step_lift above where
+//            it stalled (the lift's feed-forward), the target along d until the tip has gone step_advance, the
+//            target's xy back onto the tip; then the line's descent (its contact test), press and settle on the step,
+//            where the board reference (the given or probed plane, its slope kept) is re-anchored to the landed lead,
+//            and the slide goes on along the same line. A further stall lifts step_lift_inc more, step_max per line.
+// The line also ends on the lead's position (lead_end_along past the search's hole centre; step_end_after past the
+// stall at the step), so that a lead passing beside the barrel does not drop off the housing's far edge (a false dip).
+// The barrel's centre pin (2026-12-11; CAD: a 1 mm hemisphere, its top flush with the housing's): the lead, dipped
+// 0.1-0.2 mm into the barrel, runs into the dome 0.4-0.6 mm before the axis, long before the far wall. Taken for the far
+// wall, the upright would turn the plug up 3.3 mm before the axis. step_max_dip: a stall (slide or funnel) with the lead
+// less than that below the reference is stepped over as well (the lead lands on the pin's top, the plug's bore then
+// comes over the dome and drops around the pin, where it stalls deep: the far wall's stall, upright, hold).
+//
+// Find only (2026-12-18, the DC jack; find_only, off by default): the peg's face flat, parallel to the
+// given board plane (the jack's housing, touched before), tilt 0 and peg_radius 0 (the lead is the face's centre). Each
+// line lands on the housing (its height must be the plane's within find_land_tol, else "off-square": it ends, the metal
+// lies 0.47 mm or more lower), slides, and ends as "found" once the face is find_depth below the housing for find_hold,
+// or find_max_depth below it at once, or stopped with half of find_depth below it: the target goes back onto the tip, the press out, and the run ends THERE (no lift).
+// Never the upright, the hold or the funnel (enter() throws). The press fades to 0 and the z target stops at
+// find_max_depth, so that a peg right over the hole does not go further in.
 
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -241,6 +266,12 @@ struct Config {
   double stall_window = 0.2;
   double stall_fraction = 0.2;
   double trust_depth = 2.0e-5;
+  // Relative hole test (2026-12-16, the DC jack; tuning.yaml hole_detection): dip_drop > 0 replaces the plane
+  // test: the slide is over the hole once the lead has dropped dip_drop within the last dip_window s (no reference
+  // plane: a wrong touch plane or a step's height does not matter), the funnel's depth then counted from the lead's
+  // top in that window. The plane still sets the z target. 0: the plane test (dip_depth below the plane).
+  double dip_drop = 0.0;  // m
+  double dip_window = 1.0;  // s
   double wall_push = 0.25;
   double upright_rate = 0.1;  // rad/s
   // s: then jammed if the tip is not jam_depth below the board top (tilt_search.py hold_s; 2 until 2026-11-18)
@@ -249,6 +280,10 @@ struct Config {
   // retry). 3 mm until 2026-11-18 (tilt_search.py 2026-11-17: an L-shape peg centred 1-3 mm deep in the 0.2 mm hole
   // was treated as on the rim and wedged).
   double jam_depth = 0.001;
+  // Seated (2026-12-16, the DC jack): a hold stall (hold_stall s without progress) with the tip at least this deep
+  // under the board top is inserted (the plug on the barrel's bottom short of insert_depth: the tip's height is
+  // only as good as the pivot). NaN: off (the stall's sweep, retry, jam as before).
+  double seated_depth = std::numeric_limits<double>::quiet_NaN();
   double hold_timeout = 40.0;  // s in hold and retry: then jammed (20 until 2026-11-18: the wiggle and sweep take ~15 s)
   // Upright levelling (tilt_search.py 2026-11-17: joint stiction left 1.3-2.3 deg, the press dropped the tilted peg
   // into the 0.2 mm L-hole and straightening it there levered it into the hole's yaw limit).
@@ -314,12 +349,62 @@ struct Config {
   // (0.01 at the settle), above trust_depth: the start's stiction stall became an upright 21 mm from the hole, five
   // attempts alike. 0: none (as before).
   double board_ref_travel = 0.0;
+  // Step-over (above; 2026-12-10, demo DC jack). step_lift 0: none, a stall without a dip is shallow as before. The
+  // landed lead is the new reference if it is at most step_max_height above the line's plane (without the settle's
+  // offset) and at most 0.8 mm below it, else the line is shallow; the reference goes back when the line ends. Needs
+  // lines, a board plane (the probe or --board-plane) and no start in the hole.
+  double step_lift = 0.0;  // m above the stalled tip (1 mm for the demo)
+  double step_lift_inc = 0.0005;  // m more per further step-over on the same line
+  double step_advance = 0.0006;  // m of tip travel along d before the descent (the housing's rim: 0.9 mm in CAD)
+  double step_block = 0.0025;  // m of target travel beyond step_advance without the tip: blocked (the next step-over)
+  double step_pause = 0.3;  // s
+  // The lift: the target rises at approach_speed until the tip has risen step_lift (joint stiction: a fixed 1 mm target
+  // left the toy plant's sticky tip 0.5 mm short of it), at most step_lift_lead above that, then stops at the tip.
+  double step_lift_lead = 0.002;  // m
+  double step_timeout = 3.0;  // s for the lift
+  // m of target travel after the landing's preload in which a slide stall is the friction lag taking up (the target
+  // runs on and breaks it free), as board_ref_travel at the line's start; dips count as always.
+  double step_grace = 0.002;
+  double step_max_height = 0.002;  // m
+  int step_max = 2;  // per line
+  // A stall with the lead less than this below the reference is a step too (the jack's centre pin, above), in the slide
+  // or the funnel; past step_max on the line it is shallow. 0: trust_depth (only stalls without a dip, as before).
+  double step_max_dip = 0.0;  // m
+  // Line end on the lead's position (2026-12-10, demo DC jack), in the slide only (the funnel's end stays the target
+  // travel's). NaN: none. lead_end_along: m along d past the search's hole centre (the expected hole, or the located
+  // search's centre); step_end_after: m along d past the lead's position at the stall of the step-over that anchored
+  // the line on a step at least dip_depth above its plane.
+  double lead_end_along = std::nan("");
+  double step_end_after = std::nan("");
+  // Tilt back (2026-12-16, demo DC jack, after the robot's first search there): the top toward -d,
+  // so the face's +d edge is raised (it rides onto the jack's housing like a skid) and its -d edge, the lead point
+  // (the lowest), trails. Every lead geometry (the lead point, the run-up, the upright's pivot, the probe, the line
+  // end) then uses e = -d; lead_run_up stays the lead's distance before the hole along d (the tip starts
+  // lead_run_up - peg_radius before it).
+  bool tilt_back = false;
+  // The slide's and the funnel's target leads the tip along d by at most this (0: unbounded, as before). Robot
+  // 2026-12-16 (demo DC jack): the plug crept up the housing's edge at ~90 % of the target's speed, never a stall,
+  // while the target ran up to 3.9 mm ahead: ~10 N into the housing for 7 s. Pinned at the cap for slide_pin_time
+  // (from the slide's or funnel's start, the preload's and the step grace's too) is a stall: step-over, far wall,
+  // shallow, as the stall test's.
+  double slide_max_lead = 0.0;  // m
+  double slide_pin_time = 0.15;  // s
   // Corner in (2026-11-25, pipeline insert's triangle_c0p2mm: five tilt searches a round from 5 mm before the rim
   // grooved the acrylic): the lead starts lead_run_up before the expected hole centre with lead_run_up inside the
   // hole's near rim, so the descent puts the lead into the hole mouth instead of onto the board. Needs a given board
   // plane (has_board_plane) as the reference: the settle does not re-anchor it to the lead (a lead in the hole would
   // become the board), and the slide-start sink check is off (the lead going down there is the point).
   bool start_in_hole = false;
+  // Find only (above).
+  bool find_only = false;
+  double find_depth = 2.0e-4;      // m below the housing: the hole
+  double find_hold = 0.1;          // s
+  double find_max_depth = 0.0015;  // m
+  double find_land_tol = 3.0e-4;   // m, the landing's (and the followed reference's) distance from the given plane
+  double find_release = 0.05;      // s, the press out once found
+  // m: a stall ends the line only with the target this far ahead of the peg (x lateral stiffness: 4.8 N at 3000 N/m, under
+  // the 5 N side limit). Simulated (flat_find_test): the pin's dome 0.05 mm proud stopped the face's front edge at ~1 N.
+  double find_stall_lead = 0.0016;
   // From the hole only: the start orientation is upright (a peg seated in a tight hole is its
   // axis; the robot's kinematics put it 0.5-1.5 deg off vertical), instead of the vertical.
   bool start_is_upright = false;
@@ -398,12 +483,12 @@ struct Config {
 
 enum Phase {
   kMove = 10, kTilt, kDescend, kPress, kSettle, kPreload, kSlide, kUpright, kHold, kRelease, kLift, kDone, kTare,
-  kSpiral, kRetry, kFunnel, kPlunge
+  kSpiral, kRetry, kFunnel, kPlunge, kStep
 };
-enum Outcome { kRunning = 0, kInserted, kMissed, kShallow, kJammed };
+enum Outcome { kRunning = 0, kInserted, kMissed, kShallow, kJammed, kFound, kOffSquare };
 
 inline const char* outcomeName(int outcome) {
-  static const char* names[] = {"running", "inserted", "missed", "shallow", "jammed"};
+  static const char* names[] = {"running", "inserted", "missed", "shallow", "jammed", "found", "off-square"};
   return names[outcome];
 }
 
@@ -425,10 +510,27 @@ class TiltSlide {
         start_p_(start_p),
         upright_(config.start_is_upright
                      ? start_rotation
-                     : Eigen::Matrix3d(Eigen::Quaterniond::FromTwoVectors(start_rotation.col(2),
-                                                                          -Eigen::Vector3d::UnitZ())
+                     : Eigen::Matrix3d(Eigen::Quaterniond::FromTwoVectors(start_rotation.col(2), axisDown(config))
                                            .toRotationMatrix() *
                                        start_rotation)) {
+    if (c_.find_only) {
+      c_.max_start_tilt = std::max(c_.max_start_tilt, 0.06);  // from the plane's normal, not the vertical
+      if (c_.tilt_deg != 0.0 || c_.peg_radius != 0.0 || c_.lead_across != 0.0 || c_.tilt_back || !c_.has_board_plane ||
+          c_.spiral || c_.probe_points != 0 || c_.step_lift != 0.0 || c_.start_in_hole || c_.start_is_upright ||
+          c_.hole_depth >= 0.0 || plunges() || c_.located_radius != 0.0 || c_.has_located_xy ||
+          std::isnan(c_.lead_end_along)) {
+        throw std::runtime_error("tilt-slide: --find-only needs --tilt-deg 0, --peg-radius 0, --board-plane, --pattern "
+                                 "lines, --probe-points 0, --located-radius 0, --lead-end-along, and no step-over, "
+                                 "plunge or start in the hole");
+      }
+      if (!(c_.find_depth > 0.0) || !(c_.find_max_depth > c_.find_depth) || c_.find_max_depth > 0.003 ||
+          !(c_.insert_depth > c_.find_max_depth) || !(c_.find_hold > 0.0) || !(c_.find_land_tol > 0.0) ||
+          c_.find_land_tol > 0.001 || !(c_.find_release > 0.0) || !(c_.find_stall_lead > 0.0) ||
+          c_.find_stall_lead > 0.003) {
+        throw std::runtime_error("tilt-slide: find depth in (0, find max depth), find max depth at most 3 mm and below "
+                                 "--insert-depth, positive hold and release times, landing tolerance in (0, 1] mm, stall lead in (0, 3] mm");
+      }
+    }
     if (c_.start_is_upright && c_.hole_depth < 0.0) {
       throw std::runtime_error("tilt-slide: --start-upright needs --from-hole (a peg seated in the hole)");
     }
@@ -452,8 +554,11 @@ class TiltSlide {
           "sin(tilt)) by 0.5 mm");
     }
     if (c_.lines < 1 || c_.line_spacing <= 0.0 || c_.slide_length <= 0.0 || c_.slide_speed <= 0.0 ||
-        c_.tilt_deg <= 0.0 || c_.tilt_deg > 4.0) {
-      throw std::runtime_error("tilt-slide: lines >= 1, positive spacing, length and speed, tilt in (0, 4] deg");
+        (c_.tilt_deg <= 0.0 && !c_.find_only) || c_.tilt_deg > (c_.tilt_back ? 15.0 : 4.0)) {
+      // Tilted back (the DC jack, 2026-12-16) up to 15 deg: the face's raised leading edge clears 2 r sin(tilt) (10 deg,
+      // the 5.5 mm plug: 0.96 mm over the 0.47-0.75 mm jack housing; 4 deg only 0.38 mm).
+      throw std::runtime_error("tilt-slide: lines >= 1, positive spacing, length and speed, tilt in (0, 4] deg ((0, 15] "
+                               "tilted back)");
     }
     if (c_.hold_tilt_gain < 0.0 || c_.hold_tilt_limit < 0.0 || c_.hold_tilt_limit > 0.07 || c_.hold_force < 0.0 ||
         c_.hold_ramp <= 0.0 || c_.hold_max_speed <= 0.0 || c_.hold_timeout < c_.post_upright ||
@@ -468,6 +573,9 @@ class TiltSlide {
       throw std::runtime_error("tilt-slide: located radius in [0, hole error]; with a located search the run-up and "
                                "spiral radius above the hole error and the slide length above twice it (sized for "
                                "it), else --located-radius 0");
+    }
+    if (!(c_.dip_drop >= 0.0) || c_.dip_drop > 0.005 || !(c_.dip_window > 0.0) || c_.dip_window > 5.0) {
+      throw std::runtime_error("tilt-slide: --dip-drop in [0, 5] mm, --dip-window in (0, 5] s");
     }
     if (c_.lost_depth < 0.0 || c_.lost_depth >= c_.dip_depth || c_.funnel_time <= 0.0 ||
         c_.end_upright_depth <= c_.dip_depth || c_.max_move_force <= 0.0) {
@@ -545,15 +653,42 @@ class TiltSlide {
                                "deg, positive eps, settle and time; yaw rate in (0, 10] deg/s, positive deadband, lead, "
                                "torque and yaw stiffness (peg_search sets it from --stiffness)");
     }
+    if (!(c_.slide_max_lead >= 0.0) || c_.slide_max_lead > 0.005 ||
+        (c_.slide_max_lead > 0.0 && (!(c_.slide_max_lead > c_.preload) || !(c_.slide_pin_time > 0.0)))) {
+      throw std::runtime_error("tilt-slide: --slide-max-lead in [0, 5] mm, above the preload, and a positive "
+                               "--slide-pin-time");
+    }
+    if (!(c_.step_lift >= 0.0) || c_.step_lift > 0.003 ||
+        (c_.step_lift > 0.0 &&
+         (!(c_.step_lift_inc >= 0.0) || !(c_.step_advance > 0.0) || c_.step_advance > 0.003 || !(c_.step_block > 0.0) ||
+          !(c_.step_pause > 0.0) || !(c_.step_timeout > 0.0) || !(c_.step_max_height > 0.0) ||
+          !(c_.step_lift_lead >= 0.0) || c_.step_lift_lead > 0.005 || !(c_.step_grace >= 0.0) ||
+          c_.step_grace > 0.01 || !(c_.step_max_dip >= 0.0) || c_.step_max_dip > 0.001 ||
+          c_.step_max_height > 0.005 || c_.step_max < 1 || c_.step_lift + (c_.step_max - 1) * c_.step_lift_inc > 0.004 ||
+          (c_.probe_points == 0 && !c_.has_board_plane) || c_.spiral || c_.start_in_hole || c_.probe_only))) {
+      throw std::runtime_error("tilt-slide: --step-lift in [0, 3] mm; with a step-over: step lift inc >= 0, step "
+                               "advance in (0, 3] mm, positive step block, pause and timeout, step max height in (0, 5] "
+                               "mm, step lift lead in [0, 5] mm, step grace in [0, 10] mm, step max dip in [0, 1] mm, step max >= 1 with the "
+                               "last lift at most 4 mm, a board plane (--probe-points or "
+                               "--board-plane), --pattern lines, no --start-in-hole and no probe only");
+    }
+    if ((!std::isnan(c_.lead_end_along) && !(c_.lead_end_along > 0.0 && c_.lead_end_along < c_.hole_error + 0.02)) ||
+        (!std::isnan(c_.step_end_after) && !(c_.step_end_after > c_.step_advance && c_.step_end_after < 0.05)) ||
+        ((!std::isnan(c_.lead_end_along) || !std::isnan(c_.step_end_after)) && c_.spiral)) {
+      throw std::runtime_error("tilt-slide: --lead-end-along in (0, hole error + 20 mm), --step-end-after in (step "
+                               "advance, 50 mm), both with --pattern lines");
+    }
     const double angle = c_.slide_dir_deg * M_PI / 180.0;
     d_ = Eigen::Vector3d(std::cos(angle), std::sin(angle), 0.0);
     a_ = Eigen::Vector3d::UnitZ().cross(d_);
+    e_ = c_.tilt_back ? Eigen::Vector3d(-d_) : d_;  // the lead's side of the peg axis (tilt_back: trailing)
+    ae_ = Eigen::Vector3d::UnitZ().cross(e_);  // the tilt's axis: the top toward e_
     p_d_ = start_p_;
     goal_ = start_p_;
     base_ = start_p_;
     if (c_.hole_depth >= 0.0) {
       base_ += (c_.hole_depth + c_.approach) * Eigen::Vector3d::UnitZ() -
-               (c_.lead_run_up + c_.peg_radius - c_.hole_offset_along) * d_ + c_.hole_offset * a_;
+               (c_.lead_run_up - c_.hole_offset_along) * d_ - c_.peg_radius * e_ + c_.hole_offset * a_;
       plane_.add(start_p_.head<2>(), start_p_.z() + c_.hole_depth, c_.settle);  // the board top about the hole
       have_board_ = true;
     } else if (above_hole) {
@@ -561,7 +696,7 @@ class TiltSlide {
       if (c_.has_hole_xy) {
         hole.head<2>() = c_.hole_xy;
       }
-      base_ = hole - (c_.lead_run_up + c_.peg_radius) * d_;
+      base_ = hole - c_.lead_run_up * d_ - c_.peg_radius * e_;
     }
     if (c_.has_board_plane) {  // as fitProbe's: three points spanning 10 mm
       board_plane::BoardPlane given(1e9, 1e-6);
@@ -573,7 +708,7 @@ class TiltSlide {
       probed_ = true;
       have_board_ = true;
     }
-    centre_ = base_ + (c_.lead_run_up + c_.peg_radius) * d_;  // the expected hole (the probe circle's centre)
+    centre_ = base_ + c_.lead_run_up * d_ + c_.peg_radius * e_;  // the expected hole (the probe circle's centre)
     base_ += c_.line_centre * a_;  // the tip's lines run through centre_ + line_centre a
     disc_base_ = base_;
     run_up_ = c_.lead_run_up;
@@ -597,7 +732,8 @@ class TiltSlide {
     time_ += dt;
     phase_time_ += dt;
     tip_vz_ += (twist(2) - tip_vz_) * std::min(1.0, dt / c_.contact_speed_filter);
-    const Eigen::Vector3d lead = p + rotation * upright_.transpose() * (c_.peg_radius * d_ + c_.lead_across * a_);
+    const Eigen::Vector3d lead = p + rotation * upright_.transpose() * (c_.peg_radius * e_ + c_.lead_across * a_);
+    lead_z_ = lead.z();
     Eigen::Vector3d tilt_now;  // the peg's measured tilt (rotation vector) and yaw (about the upright axis)
     double yaw_now;
     measure(rotation, &tilt_now, &yaw_now);
@@ -659,7 +795,7 @@ class TiltSlide {
       throw std::runtime_error("tilt-slide: the tip is more than lift_tolerance below the target before the slide "
                                "(no board under the press, or the z axis sags)");
     }
-    if (may_insert && p.z() < board_tip_z_ - c_.insert_depth) {
+    if (may_insert && !c_.find_only && p.z() < board_tip_z_ - c_.insert_depth) {
       finishLine(kInserted);
     }
 
@@ -764,6 +900,12 @@ class TiltSlide {
         if (descentContact(p, lead, f_ext_z)) {
           contact_z_ = p.z();
           goal_.z() = p.z() - c_.contact_depth;
+          // The step-over's landing: the reference to the landed lead before the press (the board follow would take a
+          // lead on the step for one floating above the plane and pull the target down).
+          if (stepping_ && !anchorStep(lead)) {
+            finishLine(kShallow);  // landed off its bounds (a contact in the air, or in a hole)
+            break;
+          }
           enter(kPress);
           break;
         }
@@ -784,9 +926,34 @@ class TiltSlide {
         break;
       }
       case kSettle: {
+        if (phase_time_ >= c_.settle && stepping_) {
+          // The step-over's landing settled: the reference to the pressed lead, then the slide goes on along the same
+          // line from the target's place on it (the preload ahead of it first).
+          stepping_ = false;
+          if (!anchorStep(lead)) {
+            finishLine(kShallow);
+            break;
+          }
+          board_tip_z_ = planeHeight(p.head<2>());
+          slide_origin_.z() = p_d_.z();
+          travel_ = (p_d_ - slide_origin_).dot(d_);
+          preload_end_ = travel_ + c_.preload;
+          step_grace_end_ = preload_end_ + c_.step_grace;
+          enter(kPreload);
+          break;
+        }
         if (phase_time_ >= c_.settle) {
           if (!probed_ && (!c_.spiral || spiral_s_ <= -run_up_ || !plane_.known())) {
             plane_.add(lead.head<2>(), lead.z(), c_.settle);
+          } else if (c_.find_only) {
+            // The landing must be on the housing the plane was touched on; its pressed height is the line's reference.
+            const double dz = lead.z() - plane_.height(lead.head<2>());
+            landings_.push_back(dz);
+            if (std::abs(dz) > c_.find_land_tol) {
+              finishLine(kOffSquare);
+              break;
+            }
+            plane_z_offset_ = dz;
           } else if (c_.has_board_plane && !probing() && !c_.start_in_hole) {
             // Re-anchor a given plane's height downward to the tilted, pressed lead on the board (keeps its slope):
             // an upright touch plane (peck) sits ~0.1-0.2 mm above a tilted 6 N lead due to compliance / tip geometry.
@@ -808,6 +975,8 @@ class TiltSlide {
           }
           slide_origin_ = p_d_;
           travel_ = 0.0;
+          preload_end_ = c_.preload;
+          step_grace_end_ = 0.0;
           enter(c_.spiral ? kSpiral : kPreload);
         }
         break;
@@ -834,6 +1003,8 @@ class TiltSlide {
           // some other direction (a slide from the target stalled at once in the toy plant).
           slide_origin_ = Eigen::Vector3d(p.x(), p.y(), p_d_.z());
           travel_ = 0.0;
+          preload_end_ = c_.preload;
+          step_grace_end_ = 0.0;
           enter(kPreload);
         } else if (spiralRadius() >= spiral_radius_) {
           spiral_done_ = true;
@@ -842,9 +1013,9 @@ class TiltSlide {
         break;
       }
       case kPreload: {
-        travel_ = std::min(c_.preload, travel_ + c_.move_speed * dt);
+        travel_ = std::min(preload_end_, travel_ + c_.move_speed * dt);
         goal_ = slide_origin_ + travel_ * d_;
-        if (travel_ >= c_.preload) {
+        if (travel_ >= preload_end_) {
           history_.clear();
           enter(kSlide);
         }
@@ -858,11 +1029,31 @@ class TiltSlide {
                                    "(a stiction stall taken for contact, or the lead started over the hole: start "
                                    "further back)");
         }
+        if (c_.find_only) {
+          slideFind(dt, p);
+          if (phase_ == kSlide) {
+            twist_d.head<3>() = c_.slide_speed * d_;
+          }
+          break;
+        }
         travel_ += c_.slide_speed * dt;
+        // The target at most slide_max_lead ahead of the tip along d (never back): the push into whatever holds the
+        // tip stays below about lateral_stiffness x slide_max_lead.
+        bool pinned = false;
+        if (c_.slide_max_lead > 0.0) {
+          const double cap = (p - slide_origin_).dot(d_) + c_.slide_max_lead;
+          if (travel_ > cap) {
+            travel_ = std::max(travel_ - c_.slide_speed * dt, cap);
+            pinned = true;
+          }
+        }
+        pin_time_ = pinned ? pin_time_ + dt : 0.0;
         goal_ = slide_origin_ + travel_ * d_;
         // A peg that drops in during the slide takes the z target with it (the z spring stays small).
         goal_.z() = std::min(goal_.z(), p.z() - c_.contact_depth);
-        twist_d.head<3>() = c_.slide_speed * d_;
+        if (!pinned) {
+          twist_d.head<3>() = c_.slide_speed * d_;
+        }
         // The slide's first board_ref_travel: the lead is on the board, whatever it reads; a given plane's height
         // follows it down there (not up: a floating tip must not lift the board).
         const bool on_board_for_sure = phase_ == kSlide && travel_ < c_.preload + c_.board_ref_travel;
@@ -880,14 +1071,42 @@ class TiltSlide {
             plane_.add(lead.head<2>(), lead.z(), dt);
           } else if (c_.has_board_plane) {
             // Keep the given 3-point slope fixed, slowly tracking scalar z-offset (stiction breakaway at slide start).
-            plane_z_offset_ = std::min(0.0, plane_z_offset_ + (lead.z() - board_z_) * std::min(1.0, dt / 1.0));
+            // Never above the line's plane, or the step-over's anchor on a step (plane_z_ceiling_, 0 without one).
+            plane_z_offset_ =
+                std::min(plane_z_ceiling_, plane_z_offset_ + (lead.z() - board_z_) * std::min(1.0, dt / 1.0));
           }
         }
-        if (phase_ == kSlide && dip > c_.dip_depth) {
+        // The hole test's depth: below the plane, or (dip_drop > 0) the drop within dip_window, in the funnel from the
+        // lead's top before it.
+        double& hole_dip = hole_dip_;
+        hole_dip = dip;
+        const double enter_dip = c_.dip_drop > 0.0 ? c_.dip_drop : c_.dip_depth;
+        if (c_.dip_drop > 0.0) {
+          if (phase_ == kSlide) {
+            if (on_board_for_sure || travel_ < step_grace_end_) {
+              lead_z_hist_.clear();  // the start's settling, a step-over's landing: no reference yet
+            }
+            lead_z_hist_.emplace_back(time_, lead.z());
+            while (lead_z_hist_.front().first < time_ - c_.dip_window) {
+              lead_z_hist_.pop_front();
+            }
+            double top = lead.z();
+            for (const auto& sample : lead_z_hist_) {
+              top = std::max(top, sample.second);
+            }
+            hole_dip = top - lead.z();
+            if (hole_dip > enter_dip) {
+              rel_ref_z_ = top;
+            }
+          } else {
+            hole_dip = rel_ref_z_ - lead.z();
+          }
+        }
+        if (phase_ == kSlide && hole_dip > enter_dip) {
           dipped_ = true;
           dip_lead_ = lead;
         }
-        if ((phase_ == kSlide && dip > c_.dip_depth) || (phase_ == kFunnel && dip < c_.lost_depth)) {
+        if ((phase_ == kSlide && hole_dip > enter_dip) || (phase_ == kFunnel && hole_dip < c_.lost_depth)) {
           enter(phase_ == kSlide ? kFunnel : kSlide);  // over the hole; back on the board
           history_.clear();
           break;
@@ -896,15 +1115,32 @@ class TiltSlide {
         while (history_.front().time < time_ - c_.stall_window) {
           history_.pop_front();
         }
-        if (on_board_for_sure) {  // a stall here is the start's stiction: the target goes on and breaks it free
+        // A stall in the slide's first board_ref_travel is the start's stiction, and after a step-over's landing the
+        // friction lag taking up (step_grace): the target goes on and breaks it free. The target held at
+        // slide_max_lead for slide_pin_time is a stall anywhere (the cap does not let it break anything free).
+        const bool pin_stall = c_.slide_max_lead > 0.0 && pin_time_ >= c_.slide_pin_time;
+        bool stalled = pin_stall;
+        if (!pin_stall && (on_board_for_sure || (phase_ == kSlide && travel_ < step_grace_end_))) {
           history_.clear();
           history_.push_back({time_, p.dot(d_), travel_});
-        } else if (phase_time_ > c_.stall_window && time_ - history_.front().time >= 0.9 * c_.stall_window) {
+        } else if (!pin_stall && phase_time_ > c_.stall_window && time_ - history_.front().time >= 0.9 * c_.stall_window) {
           const double moved = p.dot(d_) - history_.front().tip;
           const double commanded = travel_ - history_.front().travel;
-          if (moved < c_.stall_fraction * commanded) {
-            stall_depth_ = dip;
-            if (stall_depth_ < c_.trust_depth) {
+          stalled = moved < c_.stall_fraction * commanded;
+        }
+        {
+          if (stalled) {
+            pin_time_ = 0.0;
+            if (pin_stall) {
+              ++pin_stalls_;
+            }
+            stall_depth_ = hole_dip;
+            // A step: no dip (the housing's side), or one less than step_max_dip (the jack's pin; the funnel too).
+            const bool step = c_.step_lift > 0.0 && (phase_ == kSlide || stall_depth_ < c_.step_max_dip) &&
+                              stall_depth_ < std::max(c_.trust_depth, c_.step_max_dip);
+            if (step && steps_line_ < c_.step_max) {
+              startStep(p, lead);  // a step in the board (step-over)
+            } else if (step || stall_depth_ < c_.trust_depth) {
               finishLine(kShallow);
             } else {
               startUpright(rotation);
@@ -912,20 +1148,33 @@ class TiltSlide {
             break;
           }
         }
-        const bool line_end = travel_ >= c_.preload + slide_length_ + (phase_ == kFunnel ? 0.006 : 0.0);
-        if (phase_ == kFunnel && (phase_time_ >= c_.funnel_time || (line_end && dip >= c_.end_upright_depth))) {
-          stall_depth_ = dip;
+        const bool lead_end = phase_ == kSlide && leadPastEnd(lead);
+        const bool line_end = travel_ >= c_.preload + slide_length_ + (phase_ == kFunnel ? 0.006 : 0.0) || lead_end;
+        if (phase_ == kFunnel && (phase_time_ >= c_.funnel_time || (line_end && hole_dip >= c_.end_upright_depth))) {
+          stall_depth_ = hole_dip;
           startUpright(rotation);
         } else if (line_end) {
           finishLine(kMissed);
+          if (lead_end) {
+            // The target back onto the tip: it leads by the friction lag, and the release would let the tip follow
+            // it that much further (toy plant: 1.2 mm, off the housing's far edge).
+            goal_.head<2>() = p.head<2>();
+          }
         }
         break;
       }
       case kUpright: {
+        if (freeze_upright_) {
+          freeze_upright_ = false;
+          ++upright_freezes_;
+          goal_ = p;
+          startHold(p, yaw_now);
+          break;
+        }
         phi_d_ = std::max(0.0, upright_start_ - c_.upright_rate * phase_time_);
-        // Rotate about the lead point (tip = lead - R(phi) r d), pushed toward the far wall.
+        // Rotate about the lead point (tip = lead - R(phi) r e), pushed toward the far wall (+d).
         const double push = c_.wall_push * c_.press / c_.lateral_stiffness;
-        Eigen::Vector3d tip = lead - c_.peg_radius * (std::cos(phi_d_) * d_ - std::sin(phi_d_) * Eigen::Vector3d::UnitZ());
+        Eigen::Vector3d tip = lead - c_.peg_radius * (std::cos(phi_d_) * e_ - std::sin(phi_d_) * Eigen::Vector3d::UnitZ());
         tip += push * d_;
         tip += (p - tip).dot(a_) * a_;  // across the slide the target stays on the tip
         tip.z() -= c_.contact_depth;
@@ -972,6 +1221,10 @@ class TiltSlide {
         if (stuck) {
           wiggling_ = false;
         }
+        if (stuck && !std::isnan(c_.seated_depth) && p.z() < board_tip_z_ - c_.seated_depth) {
+          finishLine(kInserted);
+          break;
+        }
         if (stuck && !shallow && !swept_ && c_.sweep_range_deg > 0.0) {
           sweeping_ = swept_ = true;
           sweep_centre_ = sweep_hi_ = sweep_lo_ = yaw_now;
@@ -1011,7 +1264,7 @@ class TiltSlide {
         break;
       }
       case kRelease: {
-        force_ = release_force_ * std::max(0.0, 1.0 - phase_time_ / c_.release_time);
+        force_ = release_force_ * std::max(0.0, 1.0 - phase_time_ / (found_ ? c_.find_release : c_.release_time));
         if (phase_time_ >= c_.release_time + 0.2 && probe_release_) {
           force_ = 0.0;
           probe_release_ = false;
@@ -1035,8 +1288,9 @@ class TiltSlide {
                                     (located_ && !(c_.spiral ? spiral_done_ : ring_ + 1 >= locatedLines()));
           const bool offsets_done = !c_.line_offsets.empty() && !located_next &&
                                     offset_index_ + (located_ ? 0 : 1) >= c_.line_offsets.size();
-          const bool last = outcome == kInserted || line_ + 1 >= c_.lines || (spiral_done_ && !located_) || offsets_done;
-          if (last && outcome != kInserted && c_.lift_at_end && !returning_) {
+          const bool last = outcome == kInserted || outcome == kFound || outcome == kOffSquare ||
+                            line_ + 1 >= c_.lines || (spiral_done_ && !located_) || offsets_done;
+          if (last && outcome != kInserted && outcome != kFound && c_.lift_at_end && !returning_) {
             origin_ = Eigen::Vector3d(p_d_.x(), p_d_.y(), base_.z());  // up to the start height, done
             returning_ = true;
             enter(kLift);
@@ -1076,12 +1330,66 @@ class TiltSlide {
         }
         break;
       }
+      case kStep: {
+        // The step-over (Config): 0 pause, 1 lift, 2 advance, 3 the target's xy back onto the tip; then the descent.
+        step_time_ += dt;
+        if (step_stage_ == 0) {  // the target on the stalled tip (no push into the step), the press out
+          force_ = step_force_ * std::max(0.0, 1.0 - step_time_ / c_.step_pause);
+          goal_ = step_tip_;
+          if (step_time_ >= c_.step_pause) {
+            force_ = 0.0;
+            step_stage_ = 1;
+            step_time_ = 0.0;
+          }
+        } else if (step_stage_ == 1) {  // up until the tip has risen step_lift_now_ (the lift feed-forward below)
+          const double want = step_tip_.z() + step_lift_now_;
+          goal_.head<2>() = step_tip_.head<2>();
+          goal_.z() = std::min(want + c_.step_lift_lead, goal_.z() + c_.approach_speed * dt);
+          if (p.z() >= want) {
+            step_z_ = p.z();  // the target stops at the tip
+            goal_.z() = step_z_;
+            step_stage_ = 2;
+            step_time_ = 0.0;
+            step_travel_ = 0.0;
+          } else if (step_time_ >= c_.step_timeout) {
+            finishLine(kShallow);  // the tip did not lift
+          }
+        } else if (step_stage_ == 2) {  // along d at the slide speed until the tip has gone step_advance
+          step_travel_ += c_.slide_speed * dt;
+          goal_ = step_tip_ + step_travel_ * d_;
+          goal_.z() = step_z_;
+          if ((p - step_tip_).dot(d_) >= c_.step_advance) {
+            step_stage_ = 3;
+            step_time_ = 0.0;
+            goal_.head<2>() = p.head<2>();
+          } else if (step_travel_ >= c_.step_advance + c_.step_block) {  // blocked: the step is higher
+            if (steps_line_ < c_.step_max) {
+              step_lift_now_ += c_.step_lift_inc;
+              ++steps_line_;
+              ++steps_;
+              step_stage_ = 1;
+              step_time_ = 0.0;
+            } else {
+              finishLine(kShallow);
+            }
+          }
+        } else if ((p_d_ - goal_).norm() < 1e-7) {  // 3: the target over the tip: the line's descent onto the step
+          lag_start_ = std::max(0.0, p.z() - p_d_.z());
+          sag_start_ = std::max(0.0, p_d_.z() - p.z());
+          f_start_ = f_ext_z;
+          stall_z_ = p.z();
+          stall_time_ = 0.0;
+          stepping_ = true;
+          enter(kDescend);
+        }
+        break;
+      }
       case kDone:
         break;
     }
 
-    // Rate-limited target (phase switches move it at most max_target_speed; lift and move at move_speed).
-    const double speed = (phase_ == kLift || phase_ == kMove) ? c_.move_speed : c_.max_target_speed;
+    // Rate-limited target (phase switches move it at most max_target_speed; lift, move and step-over at move_speed).
+    const double speed = (phase_ == kLift || phase_ == kMove || phase_ == kStep) ? c_.move_speed : c_.max_target_speed;
     const Eigen::Vector3d step = goal_ - p_d_;
     const double max_step = speed * dt;
     p_d_ = step.norm() <= max_step ? goal_ : Eigen::Vector3d(p_d_ + step / step.norm() * max_step);
@@ -1093,9 +1401,10 @@ class TiltSlide {
                                "/ lateral_stiffness (the peg caught on the board or in the hole)");
     }
 
-    // Lift feed-forward (N up): only while the tip lags below a lift target, less as it speeds up.
+    // Lift feed-forward (N up): only while the tip lags below a lift target, less as it speeds up (the lift, and the
+    // step-over once lifting).
     double lift_want = 0.0;
-    if (phase_ == kLift) {
+    if (phase_ == kLift || (phase_ == kStep && step_stage_ >= 1)) {
       const double lag = p_d_.z() - p.z();
       const double ramp = std::clamp((lag - c_.lift_ff_start) / (c_.lift_ff_full - c_.lift_ff_start), 0.0, 1.0);
       const double slow = std::clamp(1.0 - std::max(twist(2), 0.0) / c_.lift_ff_max_speed, 0.0, 1.0);
@@ -1117,7 +1426,7 @@ class TiltSlide {
         correction > 0.0 ? Eigen::AngleAxisd(correction, tilt_d / correction).toRotationMatrix()
                          : Eigen::Matrix3d::Identity();
     command.rotation_d = corrected * Eigen::AngleAxisd(yaw_d_, upright_.col(2)).toRotationMatrix() *
-                         Eigen::AngleAxisd(phi_d_, a_).toRotationMatrix() * upright_;
+                         Eigen::AngleAxisd(phi_d_, ae_).toRotationMatrix() * upright_;
     command.twist_d = twist_d;
     command.force =
         force_ + (tared_ ? bias_ * std::min(1.0, (time_ - bias_start_) / bias_ramp_) : 0.0) - lift_ff_ +
@@ -1134,6 +1443,8 @@ class TiltSlide {
   bool haveBoard() const { return have_board_; }
   double tiltCorrection() const { return tilt_correction_.norm(); }  // rad, the hold's integrated tilt target
   double boardZ() const { return board_z_; }  // the board plane under the lead (this step)
+  double leadZ() const { return lead_z_; }  // the lead point's height (this step; the live plot)
+  double holeDip() const { return hole_dip_; }  // the hole test's depth in the slide and funnel (else 0)
   double boardTipZ() const { return board_tip_z_; }  // ... under the tip
   double bias() const { return bias_; }  // N, the bias press (from the tare on)
   double yawTarget() const { return yaw_d_; }  // rad about the upright axis from the start yaw
@@ -1141,6 +1452,8 @@ class TiltSlide {
   int locates() const { return locates_; }  // located searches started (after a jam), of the run
   int unlocates() const { return unlocates_; }  // ... that missed: the hole_error disc again
   int sweeps() const { return sweeps_; }
+  int steps() const { return steps_; }  // step-overs of the run (each lift, the blocked ones' higher lifts too)
+  double stepHeight() const { return step_height_; }  // m above the line's plane of the last step-over's anchor (NaN: none)
   double airPush() const { return air_push_; }  // N down, this step's descent air push (before speed scaling)
   double airPushPeak() const { return air_push_peak_; }  // N, the run's largest
   bool probed() const { return probed_; }
@@ -1152,6 +1465,20 @@ class TiltSlide {
   bool dipped() const { return dipped_; }
   Eigen::Vector3d dipLead() const { return dip_lead_; }
   Eigen::Vector3d slideDir() const { return d_; }
+  int pinStalls() const { return pin_stalls_; }
+  // The upright given up where it is (peg_search: the push sideways above --upright-max-lateral, 2026-12-16): the
+  // next step goes to the hold (the press down) at the tilt reached; the hold's tilt integrator goes on levelling.
+  void freezeUpright() {
+    if (phase_ == kUpright) freeze_upright_ = true;
+  }
+  int uprightFreezes() const { return upright_freezes_; }
+  // Find only: the hole found, the face's centre and its depth below the housing when it was; the deepest of the run;
+  // per line the landing's height above the given plane.
+  bool found() const { return found_; }
+  Eigen::Vector3d foundTip() const { return found_tip_; }
+  double foundDrop() const { return found_drop_; }
+  double deepest() const { return find_deepest_; }
+  const std::vector<double>& landings() const { return landings_; }
   bool planeKnown() const { return have_board_ && plane_.known(); }
   double planeHeight(const Eigen::Vector2d& xy) const { return plane_.height(xy) + plane_z_offset_; }
   Eigen::Vector2d planeSlope() const { return plane_.slope(); }
@@ -1173,6 +1500,64 @@ class TiltSlide {
   };
 
   double tilt() const { return c_.tilt_deg * M_PI / 180.0; }
+
+  // The direction the peg's axis points when upright: straight down; find only: into the given plane.
+  static Eigen::Vector3d axisDown(const Config& c) {
+    return c.find_only && c.has_board_plane ? Eigen::Vector3d(c.plane_slope.x(), c.plane_slope.y(), -1.0).normalized()
+                                            : Eigen::Vector3d(-Eigen::Vector3d::UnitZ());
+  }
+
+  // Find only: the peg has not followed the target over the last stall_window.
+  bool findStalled(const Eigen::Vector3d& p) const {
+    return !history_.empty() && phase_time_ > c_.stall_window && time_ - history_.front().time >= 0.9 * c_.stall_window &&
+           p.dot(d_) - history_.front().tip < c_.stall_fraction * (travel_ - history_.front().travel);
+  }
+
+  // Find only: one step of the flat slide (the face's centre is the lead).
+  void slideFind(double dt, const Eigen::Vector3d& p) {
+    travel_ += c_.slide_speed * dt;
+    const double dip = board_tip_z_ - p.z();
+    hole_dip_ = dip;
+    find_deepest_ = std::max(find_deepest_, dip);
+    find_time_ = dip >= c_.find_depth ? find_time_ + dt : 0.0;
+    // Stopped with half of find_depth below the housing: caught on the hole's edge or its pin (pushing on only adds side
+    // force). The robot's 59 slides on the flat metal (2026-12-16/17) never dipped more than 0.05 mm.
+    if (find_time_ >= c_.find_hold || dip >= c_.find_max_depth ||
+        (dip >= 0.5 * c_.find_depth && findStalled(p))) {
+      found_ = true;
+      found_tip_ = p;
+      found_drop_ = dip;
+      // The target onto the tip: nothing pushes the peg on, sideways or down.
+      const double floor = board_tip_z_ - c_.find_max_depth;
+      follow_dz_ = 0.0;
+      p_d_ = Eigen::Vector3d(p.x(), p.y(), std::max(p.z(), floor));
+      finishLine(kFound);
+      return;
+    }
+    // The reference follows the face slowly while it is on the housing (the touched slope is good to ~1 deg).
+    if (dip < 0.5 * c_.find_depth && -dip < c_.find_land_tol) {
+      plane_z_offset_ = std::clamp(plane_z_offset_ - dip * std::min(1.0, dt / 1.0), -c_.find_land_tol, c_.find_land_tol);
+    }
+    goal_ = slide_origin_ + travel_ * d_;
+    goal_.z() = std::max(std::min(goal_.z(), p.z() - c_.contact_depth), board_tip_z_ - c_.find_max_depth - follow_dz_);
+    force_ = c_.press * std::clamp((c_.find_max_depth - dip) / (c_.find_max_depth - c_.find_depth), 0.0, 1.0);
+    history_.push_back({time_, p.dot(d_), travel_});
+    while (history_.front().time < time_ - c_.stall_window) {
+      history_.pop_front();
+    }
+    if (travel_ < c_.preload + c_.board_ref_travel) {  // the start's friction
+      history_.clear();
+    } else if ((goal_ - p).dot(d_) >= c_.find_stall_lead && findStalled(p)) {
+      stall_depth_ = dip;
+      finishLine(kShallow);
+      goal_.head<2>() = p.head<2>();
+      return;
+    }
+    if (leadPastEnd(p) || travel_ >= c_.preload + slide_length_) {
+      finishLine(kMissed);
+      goal_.head<2>() = p.head<2>();
+    }
+  }
 
   // The peg's tilt from upright (rotation vector of its axis from the upright axis: horizontal) and its yaw about
   // the upright axis: rotation = R(tilt) R(yaw, upright axis) upright_ (the command's order).
@@ -1312,7 +1697,7 @@ class TiltSlide {
     if (probing()) {  // the tip that puts the lead on the next probe point (untilted), at the start height
       const double angle = (c_.probe_angle_deg + 360.0 * probe_samples_.size() / c_.probe_points) * M_PI / 180.0;
       const Eigen::Vector3d lead = centre_ + c_.probe_radius * (std::cos(angle) * d_ + std::sin(angle) * a_);
-      origin_ = lead - c_.peg_radius * d_ - c_.lead_across * a_;
+      origin_ = lead - c_.peg_radius * e_ - c_.lead_across * a_;
       origin_.z() = base_.z();
       return;
     }
@@ -1340,7 +1725,7 @@ class TiltSlide {
     run_up_ = c_.lead_run_up - shrink;
     slide_length_ = c_.slide_length - 2.0 * shrink;
     spiral_radius_ = c_.spiral_radius - shrink;
-    base_ = located ? Eigen::Vector3d(hold_xy_.x(), hold_xy_.y(), disc_base_.z()) - (run_up_ + c_.peg_radius) * d_ +
+    base_ = located ? Eigen::Vector3d(hold_xy_.x(), hold_xy_.y(), disc_base_.z()) - run_up_ * d_ - c_.peg_radius * e_ +
                           c_.line_centre * a_
                     : disc_base_;
     ring_ = 0;
@@ -1434,19 +1819,80 @@ class TiltSlide {
   // Upright from the measured tilt about a (the slide's), at the far wall.
   void startUpright(const Eigen::Matrix3d& rotation) {
     const Eigen::AngleAxisd tilt_now(rotation * upright_.transpose());
-    upright_start_ = std::max(0.0, tilt_now.angle() * tilt_now.axis().dot(a_));
+    upright_start_ = std::max(0.0, tilt_now.angle() * tilt_now.axis().dot(ae_));
     phi_d_ = upright_start_;
     level_time_ = 0.0;
     enter(kUpright);
   }
 
+  // A slide stall without a dip with the step-over on: pause, lift over the step (kStep).
+  void startStep(const Eigen::Vector3d& p, const Eigen::Vector3d& lead) {
+    if (steps_line_ == 0) {  // the line's reference, back when it ends
+      pre_step_offset_ = plane_z_offset_;
+      pre_step_ceiling_ = plane_z_ceiling_;
+    }
+    step_stall_lead_d_ = lead.dot(d_);
+    // The board follow's offset into the target (kStep does not follow): the command stays where it is.
+    p_d_.z() += follow_dz_;
+    goal_.z() += follow_dz_;
+    follow_dz_ = 0.0;
+    step_tip_ = p;
+    step_force_ = force_;
+    step_lift_now_ = c_.step_lift + steps_line_ * c_.step_lift_inc;
+    ++steps_line_;
+    ++steps_;
+    step_stage_ = 0;
+    step_time_ = 0.0;
+    history_.clear();
+    enter(kStep);
+  }
+
+  // The step-over's landing: the board reference (the plane, its slope kept) to the lead, if within the bounds.
+  bool anchorStep(const Eigen::Vector3d& lead) {
+    const double dz = lead.z() - plane_.height(lead.head<2>());
+    if (!(dz >= -0.0008 && dz <= c_.step_max_height)) {
+      return false;
+    }
+    plane_z_offset_ = dz;
+    plane_z_ceiling_ = std::max(pre_step_ceiling_, dz);
+    if (!step_raised_ && dz - pre_step_offset_ >= c_.dip_depth) {  // on a step: the line's end counts from its stall
+      step_raised_ = true;
+      step_lead_d_ = step_stall_lead_d_;
+    }
+    step_height_ = dz;
+    board_z_ = planeHeight(lead.head<2>());
+    return true;
+  }
+
+  // The slide's end on the lead's position (Config lead_end_along, step_end_after).
+  bool leadPastEnd(const Eigen::Vector3d& lead) const {
+    const double along = (lead - base_).dot(d_) - run_up_ - c_.peg_radius * e_.dot(d_);  // from the search's hole centre
+    return (!std::isnan(c_.lead_end_along) && along >= c_.lead_end_along) ||
+           (step_raised_ && !std::isnan(c_.step_end_after) && lead.dot(d_) >= step_lead_d_ + c_.step_end_after);
+  }
+
   void enter(Phase phase) {
+    if (c_.find_only && (phase == kUpright || phase == kHold || phase == kFunnel || phase == kRetry || phase == kStep ||
+                         phase == kSpiral || phase == kPlunge)) {
+      throw std::runtime_error("tilt-slide: --find-only must not straighten or press the peg in (phase " +
+                               std::to_string(static_cast<int>(phase)) + ")");
+    }
+    find_time_ = 0.0;
     phase_ = phase;
     phase_time_ = 0.0;
+    pin_time_ = 0.0;
     lifted_ = 0.0;
+    lead_z_hist_.clear();
+    hole_dip_ = 0.0;
   }
 
   void finishLine(Outcome outcome) {
+    if (steps_line_ > 0) {  // the step-over's reference back to the line's plane
+      plane_z_offset_ = pre_step_offset_;
+      plane_z_ceiling_ = pre_step_ceiling_;
+    }
+    steps_line_ = 0;
+    stepping_ = step_raised_ = false;
     outcomes_.push_back(outcome);
     release_force_ = force_;
     goal_ = p_d_;
@@ -1458,10 +1904,23 @@ class TiltSlide {
   Eigen::Vector3d start_p_;
   Eigen::Matrix3d upright_;
   Eigen::Vector3d d_, a_;
+  Eigen::Vector3d e_, ae_;  // the lead's side of the axis (d_, or -d_ with tilt_back) and the tilt's axis z x e_
+  std::deque<std::pair<double, double>> lead_z_hist_;  // (time, lead z) in the slide, the relative hole test
+  double rel_ref_z_ = 0.0;
+  double lead_z_ = 0.0;
+  bool freeze_upright_ = false;
+  int upright_freezes_ = 0;
+  double hole_dip_ = 0.0;  // the lead's top before the relative hole test's drop (the funnel's reference)
+  double pin_time_ = 0.0;  // s the slide's or funnel's target has been held at slide_max_lead ahead of the tip
+  int pin_stalls_ = 0;  // stalls from the slide_max_lead cap (the run's)
   Eigen::Vector3d base_, origin_, slide_origin_;
   Eigen::Vector3d disc_base_;  // base_ of the hole_error disc search
   Eigen::Vector3d centre_;  // the expected hole centre (start height)
   std::vector<Eigen::Vector3d> probe_samples_;  // the probe's settled leads
+  bool found_ = false;  // find only
+  Eigen::Vector3d found_tip_ = Eigen::Vector3d::Constant(std::nan(""));
+  double found_drop_ = std::nan(""), find_deepest_ = 0.0, find_time_ = 0.0;
+  std::vector<double> landings_;
   bool probed_ = false;  // the probe is done: plane_ is its plane, fixed
   bool probe_release_ = false;  // the release after a probe point
   bool returning_ = false;  // probe_only: lifting to the start height after the probe, then done
@@ -1510,6 +1969,24 @@ class TiltSlide {
   double board_z_ = 0.0;  // the board plane's height under the lead (this step)
   double board_tip_z_ = 0.0;  // ... under the tip
   double plane_z_offset_ = 0.0;  // scalar height re-anchor for a given --board-plane (keeps its slope)
+  double plane_z_ceiling_ = 0.0;  // the slide's offset tracking stays below this (0; a step-over's anchor on a step)
+  // Step-over (Config): the stage (0 pause, 1 lift, 2 advance, 3 the target over the tip), its time, the stalled tip,
+  // the lift, the advance's target travel, the press at the stall; per line: the count, the reference before it,
+  // landing (stepping_), anchored on a step (step_raised_) and the stall's lead along d then; the run's count.
+  int step_stage_ = 0;
+  double step_time_ = 0.0;
+  Eigen::Vector3d step_tip_ = Eigen::Vector3d::Zero();
+  double step_lift_now_ = 0.0;
+  double step_travel_ = 0.0;
+  double step_force_ = 0.0;
+  int steps_line_ = 0, steps_ = 0;
+  double pre_step_offset_ = 0.0, pre_step_ceiling_ = 0.0;
+  bool stepping_ = false, step_raised_ = false;
+  double step_stall_lead_d_ = 0.0, step_lead_d_ = 0.0;
+  double step_height_ = std::nan("");
+  double preload_end_ = 0.0;  // the preload's target travel (c_.preload; after a step-over, from where it lands)
+  double step_z_ = 0.0;  // the step-over's height reached (the target's in the advance)
+  double step_grace_end_ = 0.0;  // the slide's target travel up to which stalls are the friction lag (after a landing)
   bool have_board_ = false;  // the plane known (from the hole, or a line's contact)
   Eigen::Vector3d level_ = Eigen::Vector3d::Zero();  // the board normal's tilt from the vertical (rotation vector)
   double lift_ff_ = 0.0;  // N up, the lift feed-forward
