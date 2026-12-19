@@ -49,15 +49,18 @@ def save(fig, name, mode, c):
 
 
 def camera_error(mode, c):
-    """Where the camera put the jack, against the jack touched by hand, in the panel's axes."""
+    """Where the camera put the jack, against the jack touched by hand: the horizontal error, turned by the switch's yaw.
+    (The CSV's camera_minus_hand_panel_* are in the fitted panel's axes, so a wrong roll from the camera shortens them.)"""
     fig, ax = plt.subplots(figsize=(6, 5.4), layout="constrained", facecolor=c["bg"])
     axes(ax, c)
     ax.add_patch(Circle((0, 0), CLEARANCE_MM, fc=c["orange"], ec="none", alpha=0.9, zorder=3))
     ax.annotate(f"the plug's clearance\nin the jack: ±{CLEARANCE_MM:.2f} mm", (0.35, -0.3), (1.05, -0.72), color=c["ink"], fontsize=11,
                 va="center", arrowprops=dict(arrowstyle="-", color=c["mute"], lw=1))
-    side = {1: (0, 10, "center"), 2: (-11, -10, "right"), 5: (10, -5, "left"), 7: (0, 10, "center"), 6: (-11, -4, "right")}
+    side = {1: (0, 10, "center"), 2: (-11, -4, "right"), 5: (10, -5, "left"), 7: (0, 10, "center"), 6: (-11, -4, "right")}
     for t in rows("trials.csv"):
-        x, y = float(t["camera_minus_hand_panel_x_mm"]), float(t["camera_minus_hand_panel_y_mm"])
+        dx, dy, a = (float(t[k]) for k in ("camera_minus_hand_x_mm", "camera_minus_hand_y_mm", "switch_yaw_deg"))
+        c_a, s_a = np.cos(np.radians(a)), np.sin(np.radians(a))
+        x, y = dx * c_a + dy * s_a, dy * c_a - dx * s_a
         n, found = int(t["trial"]), t["result"] == "found"
         ax.plot(x, y, "o" if found else "X", ms=11 if found else 12, color=c["blue"], mec=c["bg"], mew=2, zorder=4)
         dx, dy, ha = side.get(n, (9, 4, "left"))
@@ -65,7 +68,7 @@ def camera_error(mode, c):
                     fontsize=11, ha=ha)
     mean = np.mean([float(t["camera_minus_hand_xy_mm"]) for t in rows("trials.csv")])
     ax.set_title(f"Where the camera put the jack: {mean:.1f} mm off on average", color=c["ink"], fontsize=12, loc="left")
-    ax.set(xlim=(-2.9, 2.4), ylim=(-1.2, 3.1), aspect="equal")
+    ax.set(xlim=(-2.9, 2.4), ylim=(-1.2, 3.5), aspect="equal")
     ax.set_xlabel("along the panel [mm]", color=c["mute"])
     ax.set_ylabel("across the panel [mm]", color=c["mute"])
     save(fig, "camera_error", mode, c)

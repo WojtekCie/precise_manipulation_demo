@@ -25,7 +25,8 @@ is the jack's position from the camera minus the position found by guiding the p
 
 **Placement 2.** The robot tried three times. In the first two attempts the touches did not fit one plane (0.10 and 0.11 mm), most
 likely because one of them missed the black square. In the third the touches were good, but the first line landed 0.304 mm
-below the square, just over the 0.30 mm limit, and the program stopped. After this placement the touches and the search
+below the square, just over the 0.30 mm limit, and the program stopped. The camera was 3.1 mm off along the slide, so the line
+started much closer to the hole than planned. After this placement the touches and the search
 were made more tolerant.
 
 ## Six presses
@@ -65,11 +66,12 @@ The controller's state machine runs against a geometric model of the jack, with 
 
 | test | result |
 |---|---|
-| flat search, the version used above: `flat_find_test --mc 40 1` | hole found in 39 of 40 random cases, no false finds |
-| earlier tilted search with insertion: `dc_jack_test --mc`, 8 × 40 cases | 320 of 320 inserted |
+| flat search, the version used above: `flat_find_test --mc 40 1` | 39 of 40 random cases good |
+| tilted search of `pipeline insert`, the first version: `dc_jack_test --mc 40 1` | 27 of 40 inserted |
 
-The random cases vary the housing height, friction, tilt and camera error. The tilted search did well in simulation but less
-well on the robot, which is why the flat search replaced it.
+The random cases vary the housing height, friction, tilt and camera error. The tilted search is kept for comparison. Its
+current settings (6° lean, 0.8 mm target lead) were chosen on the robot and do worse in simulation than the gentler ones
+before them (4°, 1.6 mm: 160 of 160).
 
 ## Files
 
@@ -78,5 +80,5 @@ well on the robot, which is why the flat search replaced it.
 | `trials.csv` | one row per placement: poses, camera error, touches, hole |
 | `attempts.csv` | one row per search attempt |
 | `photos.csv` | one row per photo, with the reason when it was dropped |
-| `insertions.csv` | the six presses |
+| `insertions.csv` | the six presses; forces are the peaks during the press, from the 1 kHz logs |
 | `traces/` | height and force at 50 Hz for placement 7 |

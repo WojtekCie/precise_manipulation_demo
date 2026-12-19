@@ -6,7 +6,7 @@
 
 Panels (time from the attempt's start):
   1. the tip's height over the board plane (the run's own estimate, live.csv board_z) and its target;
-  2. the phase (tilt_slide.h numbering, Polish names);
+  2. the phase (tilt_slide.h numbering);
   3. the external force along the slide, across it and down (the force guard's filtered, tared values);
   4. top view: the tip's path in the hole's frame (x along the slide, y across), the hole where the robot seated it.
 """

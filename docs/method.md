@@ -64,6 +64,8 @@ below the square.
 ## Safety
 
 - A force guard stops the motion and lifts the plug when a limit is exceeded for 30 ms.
+- **There is no side-force limit during the press**, only the 22 N downward one. The low side stiffness keeps the force down;
+  12.7–14.6 N was measured in the successful presses.
 - Touches that do not fit a plane, or a tilt above 4°, end the attempt.
 - The search can never go deeper than 1.5 mm; only the separate press step can.
 - `--dry-run` checks every option without connecting to the robot.
