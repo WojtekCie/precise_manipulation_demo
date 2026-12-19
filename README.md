@@ -106,6 +106,9 @@ docker compose run --rm robot bash -c \
   "cmake -S controller -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 && ./build/flat_find_test"
 ```
 
+One Python test is expected to fail: `test_beliefgrid.py … [hexagon_c1mm]`, a search mode of the base system that the DC demo does
+not use.
+
 To run it on a Franka Panda, follow [docs/running.md](docs/running.md).
 
 > [!WARNING]
