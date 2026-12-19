@@ -28,6 +28,9 @@ from board_pipeline.config import Config, PipelineError, load_yaml  # noqa: E402
 PIPELINE = Path(__file__).resolve().parents[1]
 TABLE = load_yaml(PIPELINE / "config" / "tilt_leads.yaml")["holes"]
 HOLES = load_yaml(PIPELINE / "config" / "holes.yaml")["holes"]
+# The DC-jack demo's switch (2026-12-11): its jack's entry in tilt_leads.yaml (tools/dc_jack_leads.py) is on another
+# board, holes_switch.yaml
+SWITCH_HOLES = load_yaml(PIPELINE / "config" / "holes_switch.yaml")["holes"]
 S = Config.template()["insert"]
 RUNS = PIPELINE.parent / "sessions" / "2026-11-19_eye_in_hand_2" / "insert"
 
@@ -768,7 +771,8 @@ def test_corner_in_default_every_shape_every_clearance():
     assert s["corner_in"] == "auto" and s["corner_in_min_found_holes"] == 0
     assert s["corner_in_max_clearance_mm"] is None
     for hole in TABLE:
-        shape, clr = HOLES[hole]["shape"], float(HOLES[hole]["clearance_mm"])
+        holes = HOLES if hole in HOLES else SWITCH_HOLES
+        shape, clr = holes[hole]["shape"], float(holes[hole]["clearance_mm"])
         for lead in TABLE[hole]["leads"]:
             depth = insert.corner_in_depth(lead, s, clr, 0, shape=shape)  # round: edge-in (insert.round_edge_in)
             assert depth is not None and 0.0 < depth <= lead["near_m"] + lead["along_m"][0] + 1e-12, hole
