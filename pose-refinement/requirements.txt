@@ -1,0 +1,23 @@
+# Board pose pipeline. Python 3.12.
+#
+#   python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
+#
+# Versions are pinned where the pipeline was validated against them. The
+# reported numbers -- rim residual 0.265 px, chain residual 0.762 mm,
+# multi-view split-half 0.208 mm -- were produced on exactly this set.
+numpy==1.26.4
+scipy==1.11.4
+opencv-contrib-python==4.11.0.86
+trimesh==5.0.0
+tqdm==4.70.0
+pyyaml==6.0.2        # franka_ws/pipeline reads the capture manifests
+
+# Capture only (boardpose/capture_board_view.py, boardpose/normalize_frames.py).
+# These come from the system ROS 2 install, NOT from pip -- run the capture
+# script with the system interpreter, or build the venv with
+# --system-site-packages if you want one environment for both:
+#
+#   rclpy, sensor_msgs, tf2_ros
+#
+# Nothing else is needed. The refinement pipeline is pure numpy/scipy/OpenCV and
+# runs with no GPU, no torch, and no ROS.
