@@ -117,8 +117,9 @@ pose-refinement/.venv/bin/pip install -r pose-refinement/requirements.txt pytest
 # C++: the controller against a simulated jack
 cd pipeline/robot_session
 docker compose build
-docker compose run --rm robot bash -c \
-  "cmake -S controller -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 && ./build/flat_find_test"
+docker compose run --rm robot bash -c "
+  cmake -S controller -B build -DCMAKE_BUILD_TYPE=Release &&
+  cmake --build build -j4 && ./build/flat_find_test"
 ```
 
 One Python test is expected to fail: `test_beliefgrid.py … [hexagon_c1mm]`, a search mode of the base system that the DC demo does
@@ -133,9 +134,9 @@ To run it on a Franka Panda, follow [docs/running.md](docs/running.md).
 
 ```
 pipeline/
-  board_pipeline/        localisation, planning and the search (find.py, paper.py, tuning.py)
-  robot_session/         1 kHz controller in C++ (peg_search.cpp, tilt_slide.h) and its simulations
-  config/                geometry, grasps and tuning of the DC jack (dc_demo.yaml, tuning_dc.yaml)
+  board_pipeline/        localisation, planning, search (find.py, paper.py, tuning.py)
+  robot_session/         1 kHz C++ controller (peg_search.cpp, tilt_slide.h), simulations
+  config/                geometry, grasps and tuning of the DC jack
   sim_mujoco/            MuJoCo model used to compare the controller with robot logs
   tools/  tests/
 pose-refinement/         edge-based pose estimation from photos
