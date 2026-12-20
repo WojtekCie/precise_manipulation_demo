@@ -1,23 +1,24 @@
 <div align="center">
 
-<!-- TODO(media): replace docs/media/insertion.gif with the 15 s clip -->
-<img src="docs/media/insertion.gif" width="820" alt="The robot slides the DC plug over the jack and presses it in">
+<img src="docs/media/insertion.webp" width="820" alt="The robot lowers the DC plug onto the jack and presses it in">
 
 # Plugging in a DC connector with a Franka Panda
 
 **A wrist camera finds the switch. Touch finds the hole.**
 
-[Full video](https://youtu.be/TODO) · [Results](docs/results.md) · [Method](docs/method.md) · [Run it](docs/running.md)
+<!-- TODO(video): add before Results: [Full video](https://youtu.be/...) · -->
+[Results](docs/results.md) · [Method](docs/method.md) · [Run it](docs/running.md)
 
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![ROS Noetic](https://img.shields.io/badge/ROS-Noetic-22314E?logo=ros&logoColor=white)
 ![libfranka 0.9.2](https://img.shields.io/badge/libfranka-0.9.2_·_1_kHz-555)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-555)](LICENSE)
 
 </div>
 
-We built a peg-in-hole system for the [ManipulationNet](https://manipulation-net.org) board. This repository takes it off the
-board and onto a real product: the robot locates a TP-Link TL-SG1005P network switch, finds its DC power jack and
+Our peg-in-hole system scored **20/20** on the [ManipulationNet benchmark](https://manipulation-net.org/leaderboards/peg_in_hole.html),
+fully autonomously. This repository takes it off the benchmark board and onto a real product: the robot locates a TP-Link TL-SG1005P network switch, finds its DC power jack and
 plugs the connector in.
 
 The camera alone is not accurate enough. It places the jack **2.6 mm** off on average, while the plug has only
@@ -77,6 +78,12 @@ improved during the series, and the electrical connection was not checked. [docs
 number and how it was measured.
 
 ## From the benchmark to a real product
+
+The base system is team **PUT LRM** (Poznan University of Technology) on the
+[ManipulationNet peg-in-hole leaderboard](https://manipulation-net.org/leaderboards/peg_in_hole.html): 20/20 points in 17 min 56 s,
+listed with the date 4 December 2026 ([video](https://youtu.be/WX-CYBd0FgQ),
+[log](https://manipulation-net.org/submission_logs/PUT_LRM/KGSN5CIK.log)). On 20 December 2026 it was 6th overall and the faster of
+the two fully autonomous entries; the five above it were teleoperated.
 
 | Kept from the ManipulationNet system | Changed for the DC jack |
 |---|---|
@@ -140,4 +147,12 @@ Linux kernel.
 - **Bartłomiej Hryniewski** ([@taliyuh](https://github.com/taliyuh)): the base system this is forked from,
   [franka-ws](https://github.com/taliyuh/franka-ws) and [pose-refinement](https://github.com/taliyuh/pose-refinement).
 
-The git history of both base repositories is kept here. Parts of the code were written with Claude (Anthropic).
+The git history of both base repositories is kept here.
+
+## License
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC. It is source-available, not an
+OSI open-source licence.
+
+The exception is [`impedance_control.cpp`](pipeline/robot_session/controller/impedance_control.cpp), which comes from Franka
+Robotics' libfranka examples under [Apache-2.0](pipeline/robot_session/controller/LICENSE-APACHE-2.0).
