@@ -17,10 +17,12 @@
 <!-- TODO(video): add before Results: [Full video](https://youtu.be/...) · -->
 [Results](docs/results.md) · [Method](docs/method.md) · [Run it](docs/running.md)
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/numbers_dark.svg">
   <img src="docs/media/numbers_light.svg" width="100%" alt="20/20: base system on the ManipulationNet benchmark. 6 of 7: switch placements where touch found the hole. 2.6 mm: average camera error that the search absorbs. 5 of 6: presses that seated the plug, in one placement.">
 </picture>
+</p>
 
 </div>
 
@@ -33,10 +35,12 @@ The camera alone is not accurate enough. It places the jack **2.6 mm** off on av
 
 ## How it works
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/pipeline_dark.svg">
   <img src="docs/media/pipeline_light.svg" width="100%" alt="Look, fit, touch, slide, press">
 </picture>
+</p>
 
 1. **Look.** One RGB-D photo from a fixed pose finds the switch anywhere in the camera's view.
 2. **Fit.** The arm photographs it from up to 8 more directions. A model of the panel's edges is fitted to every photo, and
@@ -69,10 +73,12 @@ them, each time on the first line of the first attempt.
 
 One complete run, from the first contact to the seated plug (placement 7):
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/insertion_trace_dark.svg">
   <img src="docs/media/insertion_trace_light.svg" width="100%" alt="Plug height and downward force during the search and the insertion">
 </picture>
+</p>
 
 **Limits.** Placement 2 failed after three attempts; it also had the largest camera error, 3.4 mm. The robot was asked to
 plug in only in placement 7, and one of its six presses there jammed at the mouth of the jack. The method was still being
