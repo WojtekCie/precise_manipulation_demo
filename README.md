@@ -1,19 +1,26 @@
 <div align="center">
 
-<img src="docs/media/insertion.webp" width="820" alt="The robot lowers the DC plug onto the jack and presses it in">
-
 # Plugging in a DC connector with a Franka Panda
 
 **A wrist camera finds the switch. Touch finds the hole.**
-
-<!-- TODO(video): add before Results: [Full video](https://youtu.be/...) · -->
-[Results](docs/results.md) · [Method](docs/method.md) · [Run it](docs/running.md)
 
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
 ![ROS Noetic](https://img.shields.io/badge/ROS-Noetic-22314E?logo=ros&logoColor=white)
 ![libfranka 0.9.2](https://img.shields.io/badge/libfranka-0.9.2_·_1_kHz-555)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-555)](LICENSE)
+
+<img src="docs/media/hero.webp" width="100%" alt="The robot photographs the switch, touches the black square around its DC jack four times, finds the hole and presses the plug in, next to live data from its logs">
+
+<sub>A run on the robot, sped up until the hole is found, then a close-up of a later press in real time. The numbers and curves come from the robot's logs.</sub>
+
+<!-- TODO(video): add before Results: [Full video](https://youtu.be/...) · -->
+[Results](docs/results.md) · [Method](docs/method.md) · [Run it](docs/running.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/numbers_dark.svg">
+  <img src="docs/media/numbers_light.svg" width="100%" alt="20/20: base system on the ManipulationNet benchmark. 6 of 7: switch placements where touch found the hole. 2.6 mm: average camera error that the search absorbs. 5 of 6: presses that seated the plug, in one placement.">
+</picture>
 
 </div>
 
@@ -24,15 +31,11 @@ plugs the connector in.
 The camera alone is not accurate enough. It places the jack **2.6 mm** off on average, while the plug has only
 **0.54 mm** of clearance on each side. The robot closes that gap by touch.
 
-| 6 of 7 | 2.6 mm → 0.54 mm | 5 of 6 |
-|:---:|:---:|:---:|
-| switch placements where the hole was found, each on the first line of the first attempt | average camera error the search absorbs, and the clearance it has to hit | presses at 18 N that seated the plug, all in one placement |
-
 ## How it works
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/pipeline_dark.svg">
-  <img src="docs/media/pipeline_light.svg" alt="Look, fit, touch, slide, press">
+  <img src="docs/media/pipeline_light.svg" width="100%" alt="Look, fit, touch, slide, press">
 </picture>
 
 1. **Look.** One RGB-D photo from a fixed pose finds the switch anywhere in the camera's view.
@@ -44,32 +47,31 @@ The camera alone is not accurate enough. It places the jack **2.6 mm** off on av
 5. **Press.** The controller turns soft sideways and stiff downwards, and pushes with 18 N, so the jack itself guides the plug.
 
 <div align="center">
-<img src="docs/media/vision_fits.webp" width="820" alt="The fitted panel model drawn over six photos of the switch">
+<img src="docs/media/vision_fits.webp" width="100%" alt="The fitted panel model drawn over six photos of the switch">
 <br><sub>The fitted panel model (green) in six of the seven placements. No markers on the switch.</sub>
 </div>
 
 ## Results
 
-On 18 December 2026 the switch was placed by hand in seven positions, up to 130 mm and 42° apart.
+On 18 December 2026 the switch was placed by hand in seven positions, up to 130 mm and 42° apart. Touch found the hole in six of
+them, each time on the first line of the first attempt.
 
-<table>
-<tr>
-<td width="50%"><picture>
+<p align="center">
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/camera_error_dark.svg">
-  <img src="docs/media/camera_error_light.svg" alt="Camera error in each placement against the plug's clearance">
-</picture></td>
-<td width="50%"><picture>
+  <img src="docs/media/camera_error_light.svg" width="49%" alt="Camera error in each placement against the plug's clearance">
+</picture>
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/placements_dark.svg">
-  <img src="docs/media/placements_light.svg" alt="The seven placements of the switch seen from above">
-</picture></td>
-</tr>
-</table>
+  <img src="docs/media/placements_light.svg" width="49%" alt="The seven placements of the switch seen from above">
+</picture>
+</p>
 
 One complete run, from the first contact to the seated plug (placement 7):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/insertion_trace_dark.svg">
-  <img src="docs/media/insertion_trace_light.svg" alt="Plug height and downward force during the search and the insertion">
+  <img src="docs/media/insertion_trace_light.svg" width="100%" alt="Plug height and downward force during the search and the insertion">
 </picture>
 
 **Limits.** Placement 2 failed after three attempts; it also had the largest camera error, 3.4 mm. The robot was asked to

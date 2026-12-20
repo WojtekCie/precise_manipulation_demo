@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The method diagram of the README: docs/media/pipeline_{light,dark}.svg. Standard library only."""
+"""The README's method diagram and key numbers: docs/media/{pipeline,numbers}_{light,dark}.svg. Standard library only."""
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent / "media"
@@ -9,10 +9,13 @@ THEMES = {
     "dark": dict(card="#151b23", line="#3d444d", ink="#f0f6fc", mute="#9198a1", blue="#338ced", orange="#e76624",
                  metal="#656c76", black="#05070a", hole="#151b23"),
 }
-W, H, GAP, N = 228, 300, 20, 5
-STEPS = [("Look", "One RGB-D photo finds", "the switch on the table"), ("Fit", "Panel edges fitted in up to", "8 more views, outliers dropped"),
-         ("Touch", "4 light touches measure the", "height and tilt of the square"), ("Slide", "Plug pressed with 6 N slides", "until it drops 0.2 mm"),
-         ("Press", "18 N straight down, soft", "sideways, until it is seated")]
+W, H, GAP, N = 228, 310, 20, 5
+STEPS = [("Look", "One photo finds", "the switch"), ("Fit", "Up to 8 more views", "refine its pose"),
+         ("Touch", "Four touches give", "height and tilt"), ("Slide", "The plug slides until", "it drops 0.2 mm"),
+         ("Press", "18 N straight down,", "soft to the sides")]
+NUMBERS = [("20/20", "base system on the", "ManipulationNet benchmark"), ("6 of 7", "switch placements where", "touch found the hole"),
+           ("2.6 mm", "average camera error", "that the search absorbs"), ("5 of 6", "presses that seated the", "plug, in one placement")]
+FONT = "-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,Helvetica,Arial,sans-serif"
 
 
 def jack(c, y=150):
@@ -66,17 +69,32 @@ def drawing(i, c):
 def svg(c):
     total = N * W + (N - 1) * GAP
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {H}" width="{total}" height="{H}" role="img" '
-           'aria-label="Look, fit, touch, slide, press" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Noto Sans,Helvetica,Arial,sans-serif">']
+           'aria-label="Look, fit, touch, slide, press" font-family="' + FONT + '">']
     for i, (name, a, b) in enumerate(STEPS):
         x = i * (W + GAP)
         out.append(f'<g transform="translate({x} 0)"><rect x=".75" y=".75" width="{W - 1.5}" height="{H - 1.5}" rx="12" fill="{c["card"]}" '
                    f'stroke="{c["line"]}" stroke-width="1.5"/>{drawing(i, c)}'
-                   f'<text x="18" y="238" font-size="19" font-weight="600" fill="{c["ink"]}">{i + 1}. {name}</text>'
-                   f'<text x="18" y="261" font-size="13.5" fill="{c["mute"]}">{a}</text><text x="18" y="280" font-size="13.5" fill="{c["mute"]}">{b}</text></g>')
+                   f'<text x="20" y="{H - 68}" font-size="25" font-weight="600" fill="{c["ink"]}">{i + 1}. {name}</text>'
+                   f'<text x="20" y="{H - 41}" font-size="18" fill="{c["mute"]}">{a}</text><text x="20" y="{H - 18}" font-size="18" fill="{c["mute"]}">{b}</text></g>')
         if i:
             out.append(f'<path d="M{x - 14} 110l8 8l-8 8" fill="none" stroke="{c["mute"]}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>')
     return "\n".join([*out, "</svg>\n"])
 
 
+def numbers(c):
+    w, h, n = 290, 150, len(NUMBERS)
+    total = n * w + (n - 1) * GAP
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {h}" width="{total}" height="{h}" role="img" '
+           f'aria-label="Key numbers" font-family="{FONT}">']
+    for i, (big, a, b) in enumerate(NUMBERS):
+        out.append(f'<g transform="translate({i * (w + GAP)} 0)"><rect x=".75" y=".75" width="{w - 1.5}" height="{h - 1.5}" rx="12" '
+                   f'fill="{c["card"]}" stroke="{c["line"]}" stroke-width="1.5"/>'
+                   f'<text x="22" y="62" font-size="44" font-weight="700" fill="{c["ink"]}">{big}</text>'
+                   f'<text x="22" y="98" font-size="18" fill="{c["mute"]}">{a}</text>'
+                   f'<text x="22" y="122" font-size="18" fill="{c["mute"]}">{b}</text></g>')
+    return "\n".join([*out, "</svg>\n"])
+
+
 for mode, colours in THEMES.items():
     (OUT / f"pipeline_{mode}.svg").write_text(svg(colours))
+    (OUT / f"numbers_{mode}.svg").write_text(numbers(colours))
